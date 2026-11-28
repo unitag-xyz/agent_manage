@@ -201,8 +201,8 @@ class HostBindingTest(unittest.IsolatedAsyncioTestCase):
         await web.UnixSite(runner, socket_path).start()
         try:
             with (patch("agent_manage.adapters.openclaw.factory.detect_version", return_value="2026.7.1-2"),
-                  patch("agent_manage.adapters.openclaw.v2026_7.gateway.Gateway.connect", new_callable=AsyncMock),
-                  patch("agent_manage.adapters.openclaw.v2026_7.gateway.Gateway.call", new_callable=AsyncMock) as gateway_call):
+                  patch("agent_manage.adapters.openclaw.gateway.Gateway.connect", new_callable=AsyncMock),
+                  patch("agent_manage.adapters.openclaw.gateway.Gateway.call", new_callable=AsyncMock) as gateway_call):
                 def scoped_titles(method, params, **kwargs):
                     if method == "chat.history":
                         return {}
@@ -982,15 +982,18 @@ class HostBindingTest(unittest.IsolatedAsyncioTestCase):
         async def native(request):
             ws = web.WebSocketResponse()
             await ws.prepare(request)
-            await ws.send_json({"type": "event", "event": "connect.challenge", "payload": {"nonce": "native-fixture"}})
+            await ws.send_json({"type": "event", "event": "connect.challenge",
+                                "payload": {"nonce": "native-fixture", "ts": 1234}})
             async for message in ws:
                 frame = json.loads(message.data)
                 if frame["method"] == "connect":
                     params = frame["params"]
                     observed.append(params)
                     device, token = params["device"], params["auth"]["token"]
-                    signed = "|".join(["v2", device["id"], "openclaw-control-ui", "webchat", "operator",
-                        ",".join(params["scopes"]), str(device["signedAt"]), token, "native-fixture"])
+                    self.assertEqual((params["client"]["id"], params["client"]["mode"]), ("gateway-client", "backend"))
+                    self.assertEqual(device["signedAt"], 1234)
+                    signed = "|".join(["v3", device["id"], "gateway-client", "backend", "operator",
+                        ",".join(params["scopes"]), "1234", token, "native-fixture", params["client"]["platform"].lower(), ""])
                     decode = lambda value: base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
                     Ed25519PublicKey.from_public_bytes(decode(device["publicKey"])).verify(decode(device["signature"]), signed.encode())
                     self.assertEqual(token, "fixture-one")

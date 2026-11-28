@@ -113,7 +113,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.a.publish.assert_awaited_once()
 
     async def test_subscription_refusals_do_not_consume_capacity_but_unknown_is_reserved(self):
-        from agent_manage.adapters.openclaw.v2026_7.gateway import Gateway
+        from agent_manage.adapters.openclaw.gateway import Gateway
         g = Gateway("ws://localhost", "/unused", "/unused", AsyncMock())
         g.connect = AsyncMock()
         g.ws = SimpleNamespace(closed=False)
@@ -137,6 +137,37 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         g.call = AsyncMock(return_value={"subscribed": True, "key": "fresh"})
         await g.retain_session("fresh", "main")
         self.assertEqual(g.session_observers[("fresh", "main")], 1)
+
+    async def test_fallback_gateway_must_report_the_exact_registered_version(self):
+        from agent_manage.adapters.openclaw.gateway import Gateway
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / "config.json"
+            config.write_text("{}")
+            gateway = Gateway("ws://localhost", config, root / "device.key", AsyncMock(),
+                              expected_version="2026.11.12")
+            sent = []
+
+            async def receive():
+                if not sent:
+                    return {"event": "connect.challenge", "payload": {"nonce": "challenge"}}
+                return {"type": "res", "id": sent[-1]["id"], "ok": True,
+                        "payload": {"protocol": 4, "server": {"version": "2026.11.11"}}}
+
+            async def send(frame):
+                sent.append(frame)
+
+            socket = SimpleNamespace(receive_json=receive, send_json=send, close=AsyncMock())
+            gateway.session = SimpleNamespace(ws_connect=AsyncMock(return_value=socket), close=AsyncMock())
+            with patch.object(gateway, "challenge_device", return_value=([], {})):
+                with self.assertRaises(APIError) as denied:
+                    await gateway.call("chat.send", {})
+                self.assertEqual(denied.exception.code, "RUNTIME_MISMATCH")
+                self.assertEqual([frame["method"] for frame in sent], ["connect"])
+                self.assertIsNone(gateway.reader)
+                self.assertIsNone(gateway.hello)
+            await gateway.close()
 
     async def test_history_resource_batch_and_stable_revisions(self):
         path = self.sessions / (self.sid + ".jsonl")

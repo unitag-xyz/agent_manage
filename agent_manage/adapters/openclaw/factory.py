@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 from ...core.runtime import RuntimeContext
 from ..base import RuntimeAdapter, UnsupportedRuntimeAdapter
 from .local import executable_search_path
-from .version import detect_version, implementation, load_implementation
+from .version import detect_version, load_implementation, resolve_compatibility
 
 
 def create_local(options):
@@ -38,11 +38,10 @@ def create_adapter(registration, store, workers, publish) -> RuntimeAdapter:
         if url.scheme == "ws" and url.hostname not in ("localhost", "127.0.0.1", "::1"):
             raise ValueError("Non-loopback native Gateways require wss")
 
-    binding = None
-    if "hostBinding" in registration:
-        from .host_binding import HostBinding, local_path
+    host_bound = "hostBinding" in registration
+    if host_bound:
+        from .host_binding import local_path
         config_path = local_path(registration["configPath"])
-        binding = HostBinding(registration, config_path)
     else:
         config_path = Path(registration["configPath"]).expanduser().resolve()
     context = RuntimeContext(
@@ -54,12 +53,19 @@ def create_adapter(registration, store, workers, publish) -> RuntimeAdapter:
     )
     # Remote host-bound Chat has no local OpenClaw executable. The adapter still
     # confirms the pinned version and config hash with the native server.
-    version = registration.get("externalNativeVersion") if binding else None
+    version = registration.get("externalNativeVersion") if host_bound else None
     if not isinstance(version, str):
         path, _ = executable_search_path(context.home, environment.get("PATH", os.environ.get("PATH")))
         version = detect_version(context.executable, path=path)
-    if family := implementation(version, "runtime"):
-        module = load_implementation(family, "adapter")
-        return module.OpenClawAdapter(registration, store, workers, publish, context=context, version=version,
-                                      host_binding=binding)
-    return UnsupportedRuntimeAdapter(registration, context, engine="openclaw", version=version)
+    compatibility = resolve_compatibility(version)
+    family = compatibility.adapter_folder
+    if family is None:
+        return UnsupportedRuntimeAdapter(registration, context, engine="openclaw", version=version)
+    binding = None
+    if host_bound:
+        from .host_binding import HostBinding
+        binding = HostBinding(registration, config_path, parse_config=compatibility.config_reader(),
+                              require_revision_pin="revision_pin" in compatibility.implementations)
+    module = load_implementation(family, "adapter")
+    return module.OpenClawAdapter(registration, store, workers, publish, context=context, version=version,
+                                  host_binding=binding)

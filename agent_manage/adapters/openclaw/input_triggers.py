@@ -3,7 +3,7 @@ import sqlite3
 import threading
 from collections import OrderedDict
 
-from ....core.store import canonical
+from ...core.store import canonical
 
 
 def valid_id(value):

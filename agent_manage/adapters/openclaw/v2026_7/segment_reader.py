@@ -9,19 +9,18 @@ import base64
 import hashlib
 import hmac
 import json
-import math
 import os
 import re
 import stat
 import time
 import threading
 from collections import OrderedDict
-from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
 
 from ....response import ProtocolError
 from ....segment_timing import count, timed
+from ..message_fields import millis, preview_arguments
 from ..segment_management import MAX_REFERENCE_CHARS
 
 PAGE_BYTES = 320 * 1024
@@ -91,18 +90,6 @@ def safe_file(file, roots):
     if not inside(real, root.resolve()) or not real.is_file():
         fail("FORBIDDEN", "Invalid file")
     return real
-
-
-def millis(value):
-    if isinstance(value, (float, int)) and not isinstance(value, bool) and math.isfinite(value):
-        return value
-    if isinstance(value, str):
-        try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            return int(parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).timestamp() * 1000)
-        except ValueError:
-            pass
-    return None
 
 
 def short_text(message):
@@ -1011,25 +998,6 @@ def has_display_content(message):
                 return True
         return False
     return bool(content)
-
-
-def preview_arguments(arguments):
-    if isinstance(arguments, str):
-        try:
-            # Some stored tool calls encode their arguments as JSON strings.
-            arguments = json.loads(arguments)
-        except ValueError:
-            return {}
-    if not isinstance(arguments, dict):
-        return {}
-    # Never summarize a code body by copying it; only show a bounded command/path.
-    for key in ("command", "cmd", "path", "file_path", "filePath", "url", "query", "pattern"):
-        value = arguments.get(key)
-        if isinstance(value, str) and value.strip():
-            preview = re.sub(r"\s+", " ", value[:512]).strip()[:180]
-            if preview:
-                return {key: preview}
-    return {}
 
 
 def strip_thinking_signatures(value):

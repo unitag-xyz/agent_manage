@@ -2,7 +2,7 @@
 import asyncio
 import re
 
-from ....core.errors import APIError
+from ...core.errors import APIError
 
 _SESSION_DATE_SUFFIX = re.compile(r" \([0-9]{4}-[0-9]{2}-[0-9]{2}\)")
 

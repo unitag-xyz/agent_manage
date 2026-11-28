@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 1.0.012 - 2026-11-29
+
+- Keep Chat2 run receipt lookup available without a native Gateway RPC. Report the selected adapter's history limits and read multi-page SQLite-family session rosters without silently dropping older threads.
+- Route stable OpenClaw versions to the nearest preceding adapter boundary without claiming untested versions are validated. Share the signed backend Gateway, run tracking and event forwarding across sibling adapters while keeping config and history version-specific. The Chat2 wire contract remains unchanged. Shared Host rollout requires trusted configuration revision provisioning.
+
 ## 1.0.011 - 2026-11-28
 
 - Report thread model selection readiness only when its required native Gateway methods are available.

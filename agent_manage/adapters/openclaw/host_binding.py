@@ -17,7 +17,7 @@ def native_path(value):
 
 
 class HostBinding:
-    def __init__(self, registration, config_path):
+    def __init__(self, registration, config_path, *, parse_config=json.loads, require_revision_pin=False):
         value = registration["hostBinding"]
         if not isinstance(value, dict):
             raise ValueError("hostBinding must be an object")
@@ -57,6 +57,17 @@ class HostBinding:
         if registration.get("lifecycle", "external") != "external" or not registration.get("gatewayUrl"):
             raise ValueError("Host-bound runtimes require external lifecycle and an explicit Gateway")
         self.config_path = Path(config_path)
+        self.parse_config = parse_config
+        self.revision_pin = None
+        if require_revision_pin:
+            pin = value.get("configRevisionPin")
+            if (not isinstance(pin, dict) or set(pin) != {"rawSha256", "gatewayRevision"}
+                    or not isinstance(pin["rawSha256"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", pin["rawSha256"])
+                    or not isinstance(pin["gatewayRevision"], str)
+                    or not re.fullmatch(r"hmac-sha256:v1:[A-Za-z0-9_-]{43}", pin["gatewayRevision"])):
+                raise APIError("RUNTIME_MISMATCH", "Trusted configuration revision pin is required")
+            self.revision_pin = (pin["rawSha256"], pin["gatewayRevision"])
         config = self.read_config()
         self.token_digest = self.check_token(config)
         self.validate_agents(config)
@@ -76,7 +87,7 @@ class HostBinding:
 
     def read_config(self):
         try:
-            config = json.loads(self.config_bytes())
+            config = self.parse_config(self.config_bytes())
             if hasattr(self, "token_digest") and self.check_token(config) != self.token_digest:
                 raise APIError("RUNTIME_MISMATCH", "Gateway token changed; reload trusted registration")
             return config
@@ -85,7 +96,10 @@ class HostBinding:
 
     def config_bytes(self):
         local_path(str(self.config_path))
-        return read_without_links(self.config_path, 8 * 1024 * 1024)
+        raw = read_without_links(self.config_path, 8 * 1024 * 1024)
+        if self.revision_pin and hashlib.sha256(raw).hexdigest() != self.revision_pin[0]:
+            raise APIError("RUNTIME_MISMATCH", "Mounted configuration no longer matches the trusted revision pin")
+        return raw
 
     @staticmethod
     def check_token(config):
@@ -113,9 +127,12 @@ class HostBinding:
             path = native_path(payload.get("path"))
         except (ValueError, TypeError) as exc:
             raise APIError("RUNTIME_MISMATCH", "Gateway did not confirm its native configuration path") from exc
-        if path != self.native_config or payload.get("hash") != hashlib.sha256(raw).hexdigest():
+        raw_hash = hashlib.sha256(raw).hexdigest()
+        expected = self.revision_pin[1] if self.revision_pin else raw_hash
+        if (path != self.native_config or payload.get("hash") != expected
+                or self.revision_pin and raw_hash != self.revision_pin[0]):
             raise APIError("RUNTIME_MISMATCH", "Gateway configuration snapshot differs from the trusted local mount")
-        if self.check_token(json.loads(raw)) != self.token_digest:
+        if self.check_token(self.parse_config(raw)) != self.token_digest:
             raise APIError("RUNTIME_MISMATCH", "Gateway token changed; update trusted registration before reconnecting")
 
     def agent_native_identity(self, binding):

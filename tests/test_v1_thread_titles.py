@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import AsyncMock
 
-from agent_manage.adapters.openclaw.v2026_7.thread_titles import enrich_titles, project_titles
+from agent_manage.adapters.openclaw.thread_titles import enrich_titles, project_titles
 from agent_manage.core.errors import APIError
 
 

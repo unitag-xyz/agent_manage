@@ -77,6 +77,26 @@ class StoreTest(unittest.TestCase):
 
 @unittest.skipUnless(SERVER_AVAILABLE, "Install the server extra to test adapter selection")
 class AdapterSelectionTest(unittest.IsolatedAsyncioTestCase):
+    async def test_gateway_roster_pagination_never_returns_a_partial_success(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from agent_manage.adapters.openclaw.v2026_11.adapter import OpenClawAdapter
+
+        adapter = OpenClawAdapter.__new__(OpenClawAdapter)
+        for size in (0, 1000, 1001):
+            async def page(method, params):
+                start = params.get("offset", 0)
+                return {"sessions": [{"key": f"agent:main:{i}"} for i in
+                                     range(start, min(start + params["limit"], size))]}
+            adapter.gateway = SimpleNamespace(call=AsyncMock(side_effect=page))
+            self.assertEqual(len(await adapter.complete_index("main")), size)
+        for result in ({"sessions": [], "hasMore": True},
+                       {"sessions": [{"key": "agent:main:repeat"}], "hasMore": True}):
+            adapter.gateway = SimpleNamespace(call=AsyncMock(return_value=result))
+            with self.assertRaises(APIError) as refused:
+                await adapter.complete_index("main")
+            self.assertEqual(refused.exception.code, "NATIVE_PROTOCOL_ERROR")
+
     async def test_thread_model_capabilities_require_all_native_methods(self):
         from types import SimpleNamespace
         from agent_manage.adapters.openclaw.v2026_7.adapter import OpenClawAdapter
@@ -100,13 +120,12 @@ class AdapterSelectionTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_runtime_protocol_match_does_not_grant_transcript_or_codex_compatibility(self):
         from agent_manage.adapters.openclaw import version
-        from agent_manage.adapters.versions import VersionFamily
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
-            rule = VersionFamily("v2026_7", lambda v: v == "2026.8.1", frozenset({"runtime"}))
-            with (patch.object(version, "FAMILIES", (*version.FAMILIES, rule)),
-                  patch("agent_manage.adapters.openclaw.factory.detect_version", return_value="2026.8.1")):
+            rule = version.RuntimeBoundary("v2026_7", (2026, 11, 12))
+            with (patch.object(version, "RUNTIME_BOUNDARIES", (*version.RUNTIME_BOUNDARIES, rule)),
+                  patch("agent_manage.adapters.openclaw.factory.detect_version", return_value="2026.11.12")):
                 service = build_service({"stateDirectory": str(root / "manager"), "runtimes": [{
                     "id": "one", "environmentId": "one", "configPath": str(root / "unread-config"),
                 }]})
@@ -126,7 +145,7 @@ class AdapterSelectionTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             runtimes = []
-            for identifier, version in (("tested", "2026.7.1-2"), ("july", "2026.7.1-35"), ("future", "2026.8.1")):
+            for identifier, version in (("tested", "2026.7.1-2"), ("july", "2026.7.1-35"), ("future", "2026.11.12")):
                 package = root / identifier
                 package.mkdir()
                 executable = package / "openclaw"
@@ -140,10 +159,8 @@ class AdapterSelectionTest(unittest.IsolatedAsyncioTestCase):
                     registration["environment"] = {"PATH": str(package)}
                 runtimes.append(registration)
 
-            with (patch("agent_manage.adapters.openclaw.v2026_7.adapter.Gateway") as gateway,
-                  patch.dict(os.environ, PATH=str(root / "tested"))):
+            with patch.dict(os.environ, PATH=str(root / "tested")):
                 service = build_service({"stateDirectory": str(root / "manager"), "runtimes": runtimes})
-                gateway.assert_not_called()
             try:
                 tested = service.adapter("tested")
                 self.assertEqual(tested.capabilities()["adapter"], "openclaw-july")
@@ -152,12 +169,14 @@ class AdapterSelectionTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(july.capabilities()["adapter"], "openclaw-july")
                 self.assertEqual(july.capabilities()["validation"], "unverified")
                 future = service.adapter("future")
-                self.assertFalse(future.supported)
-                self.assertEqual(future.version, "2026.8.1")
-                self.assertIsNone(future.capabilities()["adapter"])
-                self.assertEqual(future.capabilities()["methods"]["agents.list"]["support"], "unsupported")
+                self.assertTrue(future.supported)
+                self.assertEqual(future.version, "2026.11.12")
+                self.assertEqual(future.capabilities()["adapter"], "openclaw-november")
+                self.assertEqual(future.capabilities()["validation"], "unverified")
+                self.assertEqual(future.gateway.expected_version, "2026.11.12")
+                self.assertIsNone(future.gateway.ws)
                 with self.assertRaises(APIError) as error:
-                    await future.invoke("agents.list", {})
+                    await future.invoke("connections.login", {})
                 self.assertEqual(error.exception.code, "UNSUPPORTED_VERSION")
             finally:
                 await service.close()
@@ -235,7 +254,8 @@ class APITest(unittest.IsolatedAsyncioTestCase):
         socket = web.WebSocketResponse()
         await socket.prepare(request)
         self.native_connections.append(socket)
-        await socket.send_json({"type": "event", "event": "connect.challenge", "payload": {"nonce": "fixture-nonce"}})
+        await socket.send_json({"type": "event", "event": "connect.challenge",
+                                "payload": {"nonce": "fixture-nonce", "ts": 1234}})
         async for item in socket:
             frame = json.loads(item.data)
             self.native_calls.append(frame)

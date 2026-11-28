@@ -58,7 +58,7 @@ class SharedPlatformRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(request.headers["Origin"], origin)
                     ws = web.WebSocketResponse()
                     await ws.prepare(request)
-                    await ws.send_json({"event": "connect.challenge", "payload": {"nonce": "fixture"}})
+                    await ws.send_json({"event": "connect.challenge", "payload": {"nonce": "fixture", "ts": 1234}})
                     async for message in ws:
                         frame = message.json()
                         hits.append((runtime, generation, frame["method"]))

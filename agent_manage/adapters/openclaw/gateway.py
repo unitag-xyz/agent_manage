@@ -13,9 +13,10 @@ import aiohttp
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives import serialization
 
-from ....core.errors import APIError
-from ....core.store import canonical, now_ms
-from ....file_io import atomic_write_bytes
+from ... import __version__
+from ...core.errors import APIError
+from ...core.store import canonical
+from ...file_io import atomic_write_bytes
 
 
 def b64(value):
@@ -23,7 +24,12 @@ def b64(value):
 
 
 class Gateway:
-    def __init__(self, url, config_path, device_path, on_event, *, origin=None, expected_version=None, host_binding=None):
+    client_id = "gateway-client"
+    client_mode = "backend"
+    client_version = __version__
+
+    def __init__(self, url, config_path, device_path, on_event, *, origin=None, expected_version=None,
+                 host_binding=None, parse_config=json.loads):
         self.url, self.config_path, self.device_path = url, Path(config_path), Path(device_path)
         parsed = urlsplit(url)
         self.origin = origin or urlunsplit(("https" if parsed.scheme == "wss" else "http", parsed.netloc, "", "", ""))
@@ -38,9 +44,10 @@ class Gateway:
         self.paused = False
         self.expected_version = expected_version
         self.host_binding = host_binding
+        self.parse_config = parse_config
         self.unix_socket = None
 
-    def device(self, token, nonce):
+    def device(self, token, nonce, *, stamp):
         path = self.device_path
         if path.is_symlink():
             raise ValueError("Device identity must not be a link")
@@ -52,12 +59,21 @@ class Gateway:
             raise ValueError("Device identity must be private")
         key = Ed25519PrivateKey.from_private_bytes(path.read_bytes())
         public = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-        identifier, stamp = hashlib.sha256(public).hexdigest(), now_ms()
+        identifier = hashlib.sha256(public).hexdigest()
         scopes = ["operator.read", "operator.write", "operator.admin"]
-        payload = "|".join(["v2", identifier, "openclaw-control-ui", "webchat", "operator",
-                            ",".join(scopes), str(stamp), token, nonce])
+        payload = self.device_payload(identifier, scopes, stamp, token, nonce)
         return scopes, {"id": identifier, "publicKey": b64(public), "signature": b64(key.sign(payload.encode())),
                         "signedAt": stamp, "nonce": nonce}
+
+    def device_payload(self, identifier, scopes, stamp, token, nonce):
+        return "|".join(["v3", identifier, self.client_id, self.client_mode, "operator",
+                         ",".join(scopes), str(stamp), token, nonce, sys.platform.lower(), ""])
+
+    def challenge_device(self, token, payload):
+        stamp = payload.get("ts")
+        if type(stamp) is not int or stamp <= 0:
+            raise APIError("NATIVE_PROTOCOL_ERROR", "Native challenge is missing its signing timestamp")
+        return self.device(token, payload["nonce"], stamp=stamp)
 
     async def connect(self):
         async with self.lock:
@@ -81,15 +97,16 @@ class Gateway:
                 if self.host_binding:
                     self.host_binding.read_config()
                 config_raw = self.host_binding.config_bytes() if self.host_binding else self.config_path.read_bytes()
-                config = json.loads(config_raw)
+                config = self.parse_config(config_raw)
                 token = config.get("gateway", {}).get("auth", {}).get("token", "")
                 if not isinstance(token, str):
                     raise APIError("NATIVE_AUTH_REQUIRED", "Gateway SecretRef requires an explicit credential resolver")
-                scopes, device = self.device(token, challenge["payload"]["nonce"])
+                scopes, device = self.challenge_device(token, challenge["payload"])
                 identifier = uuid.uuid4().hex
                 await self.ws.send_json({"type": "req", "id": identifier, "method": "connect", "params": {
                     "minProtocol": 4, "maxProtocol": 4,
-                    "client": {"id": "openclaw-control-ui", "version": "control-ui", "platform": sys.platform, "mode": "webchat"},
+                    "client": {"id": self.client_id, "version": self.client_version,
+                               "platform": sys.platform, "mode": self.client_mode},
                     "role": "operator", "scopes": scopes, "device": device, "caps": ["tool-events"],
                     "auth": {"token": token}, "locale": "en-US"}})
                 async def handshake():
@@ -123,7 +140,7 @@ class Gateway:
                     raise APIError("RUNTIME_MISMATCH", "Gateway does not confirm the registered configuration path")
                 self.hello = hello
                 self.session_observers.clear()
-                from ....core.runtime import CURRENT_WRITE_GUARD
+                from ...core.runtime import CURRENT_WRITE_GUARD
                 guard = CURRENT_WRITE_GUARD.set(None)
                 try:
                     self.reader = asyncio.create_task(self.read_loop())

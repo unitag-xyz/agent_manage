@@ -14,7 +14,7 @@ from pathlib import Path
 try:
     from aiohttp import web
     from aiohttp.test_utils import TestServer
-    from agent_manage.adapters.openclaw.v2026_7.gateway import Gateway
+    from agent_manage.adapters.openclaw.gateway import Gateway
     SERVER_AVAILABLE = True
 except ModuleNotFoundError:
     SERVER_AVAILABLE = False
@@ -114,7 +114,7 @@ class NativeGatewayTest(unittest.IsolatedAsyncioTestCase):
                 except Exception as error:
                     self.fail(f"Native handshake failed: {getattr(error, 'details', None)}\n" + (root / "gateway.log").read_text()[-6000:])
                 self.assertIsNotNone(gateway.hello)
-                from agent_manage.adapters.openclaw.v2026_7.thread_titles import enrich_titles
+                from agent_manage.adapters.openclaw.thread_titles import enrich_titles
                 row = {"title": None}
                 targets = {old_key: (session_id, row, False)}
                 for expected in ("hihi", "Renamed fixture"):

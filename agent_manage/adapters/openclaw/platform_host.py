@@ -1,20 +1,20 @@
 """OpenClaw-specific profile and connection handling for platform Chat."""
 
 import asyncio
-import json
 import re
 import stat
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from .host_binding import native_path
-from .version import implementation
+from .version import config_reader, implementation
 from ...core.errors import APIError
 from ...path_io import read_without_links
 
 
 class OpenClawPlatformHost:
-    profile_fields = {"gatewayUrl", "executable", "gatewaySocket", "nativeVersion", "gatewayOrigin", "gatewayOriginDomain"}
+    profile_fields = {"gatewayUrl", "executable", "gatewaySocket", "nativeVersion",
+                      "gatewayOrigin", "gatewayOriginDomain", "configRevisionPin"}
     shared_profile_fields = {"gatewayOriginDomain", "nativeVersion"}
 
     @staticmethod
@@ -46,6 +46,10 @@ class OpenClawPlatformHost:
         if self.native_version is not None and (self.gateway_socket is None or not isinstance(self.native_version, str)
                 or implementation(self.native_version, "runtime") is None):
             raise ValueError("Invalid native version for private relay")
+        self.revision_pin = profile.get("configRevisionPin")
+        needs_pin = self.native_version and implementation(self.native_version, "revision_pin") is not None
+        if bool(needs_pin) != (self.revision_pin is not None):
+            raise ValueError("This native version and the trusted configuration revision pin must be registered together")
         gateway = urlsplit(self.gateway_url)
         if (not isinstance(self.origin, str) or gateway.scheme != "ws"
                 or gateway.hostname != "127.0.0.1" or not gateway.port):
@@ -68,12 +72,13 @@ class OpenClawPlatformHost:
             "executable": self.executable, "gatewayUrl": self.gateway_url, "gatewayOrigin": self.origin,
             **({"externalNativeVersion": self.native_version} if self.native_version else {}),
             "hostBinding": {"bindingId": self.generation, "nativeConfigPath": "/home/node/.openclaw/openclaw.json",
+                **({"configRevisionPin": self.revision_pin} if self.revision_pin is not None else {}),
                 "pathMappings": [{"native": "/home/node/.openclaw", "local": str(self.mount / "config")},
                     {"native": "/home/node/.openclaw/workspace", "local": str(self.mount / "workspace")}],
                 "instanceChat": instance_chat, "agentBindings": bindings}}
 
     def granted_workspace(self, grant):
-        config = json.loads(read_without_links(self.mount / "config/openclaw.json", 8 * 1024 * 1024))
+        config = self.read_config()
         agents = config.get("agents", {})
         candidates = [agent for agent in agents.get("list", []) if agent.get("id") == grant.native_agent_id]
         if len(candidates) != 1:
@@ -83,9 +88,12 @@ class OpenClawPlatformHost:
             raise APIError("RUNTIME_MISMATCH", "Agent workspace is outside the trusted state mount")
         return workspace
 
+    def read_config(self):
+        return config_reader(self.native_version)(read_without_links(self.mount / "config/openclaw.json", 8 * 1024 * 1024))
+
     def verify_native_origin(self):
         if self.origin_domain is not None:
-            config = json.loads(read_without_links(self.mount / "config/openclaw.json", 8 * 1024 * 1024))
+            config = self.read_config()
             allowed = config.get("gateway", {}).get("controlUi", {}).get("allowedOrigins")
             if not isinstance(allowed, list) or self.origin not in allowed:
                 raise APIError("ORIGIN_MISMATCH", "The generated Gateway Origin is not configured in OpenClaw")
