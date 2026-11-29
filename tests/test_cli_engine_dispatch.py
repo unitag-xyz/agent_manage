@@ -71,12 +71,12 @@ class CliEngineRoutingTests(unittest.TestCase):
             self.assertFalse(path.exists())
             self.assertEqual(execution.calls, ["create_instance", "get_current_model"])
 
-    def test_every_parser_command_has_an_openclaw_operation(self):
+    def test_every_engine_command_has_an_openclaw_operation(self):
         import argparse
         from agent_manage.cli import CLI_OPERATIONS, build_parser
         from agent_manage.adapters.openclaw.execution import OpenClawExecution
         commands = next(a.choices for a in build_parser()._actions if isinstance(a, argparse._SubParsersAction))
-        self.assertEqual(set(commands), set(CLI_OPERATIONS))
+        self.assertEqual(set(commands) - {"instance-profile"}, set(CLI_OPERATIONS))
         self.assertEqual(set(CLI_OPERATIONS.values()), OpenClawExecution.operations)
 
     def test_native_prerequisites_and_workspace_belong_to_selected_driver(self):

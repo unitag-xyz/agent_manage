@@ -73,6 +73,30 @@ def create_app(service, platform_pool=None, platform_release=None):
 
     app = web.Application(middlewares=[boundary], client_max_size=MAX_REQUEST)
     app[SERVICE] = service
+    if shared:
+        from functools import lru_cache
+        from .core.instance_profiles import InstanceProfileStore
+        from .instance_profile_transport import ScopedProfileSockets, add_instance_profile_routes
+
+        @lru_cache(maxsize=1)
+        def profile_store():
+            return InstanceProfileStore(service.store.path.parent)
+
+        add_instance_profile_routes(app, profile_store)
+        profile_sockets = ScopedProfileSockets(profile_store)
+        profile_task = None
+
+        async def start_profile_sockets(app):
+            nonlocal profile_task
+            profile_task = asyncio.create_task(profile_sockets.run())
+
+        async def stop_profile_sockets(app):
+            if profile_task is not None:
+                profile_task.cancel()
+                await asyncio.gather(profile_task, return_exceptions=True)
+
+        app.on_startup.append(start_profile_sockets)
+        app.on_cleanup.append(stop_profile_sockets)
 
     def bearer(request):
         value = request.headers.get("Authorization", "")

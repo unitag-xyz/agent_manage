@@ -4,6 +4,7 @@ import time
 
 _CLI_IMPORT_STARTED = time.perf_counter()
 
+import argparse
 import json
 import os
 import sys
@@ -91,6 +92,14 @@ def build_parser():
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    profile = subparsers.add_parser("instance-profile").add_subparsers(dest="profile_action", required=True)
+    profile.add_parser("get")
+    profile_update = profile.add_parser("update")
+    profile_update.add_argument("--friendly-name", "--name", dest="friendlyName", default=argparse.SUPPRESS)
+    profile_update.add_argument("--icon-url", "--avatar-url", dest="iconUrl", default=argparse.SUPPRESS)
+    profile_update.add_argument("--description", default=argparse.SUPPRESS)
+    profile_update.add_argument("--clear", choices=("friendlyName", "iconUrl", "description"), action="append", default=[])
 
     create_instance = subparsers.add_parser("create-instance")
     _add_instance_arguments(create_instance)
@@ -244,6 +253,12 @@ def _main(argv: Optional[List[str]] = None) -> int:
     try:
         args = parser.parse_args(argv)
         _reject_container_path_overrides(raw_argv)
+        if args.command == "instance-profile":
+            from .instance_profile_cli import execute
+            if args.dry_run:
+                raise APIError("INVALID_ARGUMENT", "Instance profile does not support --dry-run")
+            print_json(build_success_response(execute(args)))
+            return 0
         driver = cli_driver(args)
         if driver.open_local is None:
             raise APIError("UNSUPPORTED", "Runtime engine does not support local execution")

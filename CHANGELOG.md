@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.0.014 - 2026-11-29
+
+- Add Host instance profiles with owner-scoped CLI access, platform initialization, and revisioned synchronization. Chat state and Fly are unchanged.
+
 ## 1.0.013 - 2026-11-29
 
 - Shared Host Chat can enroll its signed backend device on first use with OpenClaw 2026.7.1 through the optional Host pairing socket. No browser changes or disabled device checks are required. Install the Host helper before enabling the new Manager build.
