@@ -124,6 +124,12 @@ class OpenClawPlatformHost:
             raise APIError("NOT_READY", "The native relay is unavailable")
 
     async def connect(self, adapter):
+        if (self.native_version == "2026.7.1" and
+                self.gateway_socket == f"/run/unitag-chat/r/{self.generation}/openclaw.sock"):
+            from functools import partial
+            from .v2026_7.host_pairing import enroll
+            await adapter.gateway.connect(enroll=partial(enroll, self.instance, self.generation))
+            return
         await adapter.gateway.connect()
 
     def resume(self, adapter):

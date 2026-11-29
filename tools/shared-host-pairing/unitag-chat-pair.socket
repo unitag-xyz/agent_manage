@@ -1,0 +1,14 @@
+[Unit]
+Description=Private shared Manager device enrollment
+
+[Socket]
+ListenStream=/run/unitag-chat/pair.sock
+SocketUser=root
+SocketGroup=unitag-gateway
+SocketMode=0660
+Accept=yes
+MaxConnections=8
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

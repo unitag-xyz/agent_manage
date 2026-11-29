@@ -1,0 +1,19 @@
+[Unit]
+Description=Enroll one shared Manager device
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/lib/unitag-chat-pair/broker.py
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+StateDirectory=unitag-chat-pair
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+RuntimeMaxSec=10

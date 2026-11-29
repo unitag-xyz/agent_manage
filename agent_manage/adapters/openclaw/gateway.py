@@ -75,7 +75,7 @@ class Gateway:
             raise APIError("NATIVE_PROTOCOL_ERROR", "Native challenge is missing its signing timestamp")
         return self.device(token, payload["nonce"], stamp=stamp)
 
-    async def connect(self):
+    async def connect(self, *, enroll=None):
         async with self.lock:
             if self.closing or self.paused:
                 raise APIError("NOT_READY", "Native Gateway transport is not active")
@@ -88,79 +88,89 @@ class Gateway:
             if self.session is None:
                 transport = aiohttp.UnixConnector(path=self.unix_socket) if self.unix_socket else None
                 self.session = aiohttp.ClientSession(connector=transport, timeout=aiohttp.ClientTimeout(total=20))
+            for attempt in range(2):
+                if await self._handshake(enroll=enroll if attempt == 0 else None):
+                    return
+
+    async def _handshake(self, *, enroll):
+        try:
+            self.ws = await self.session.ws_connect(self.url, origin=self.origin,
+                heartbeat=20, max_msg_size=4 * 1024 * 1024)
+            challenge = await asyncio.wait_for(self.ws.receive_json(), 10)
+            if challenge.get("event") != "connect.challenge" or not isinstance(challenge.get("payload", {}).get("nonce"), str):
+                raise APIError("NATIVE_PROTOCOL_ERROR", "Gateway did not send a supported challenge")
+            if self.host_binding:
+                self.host_binding.read_config()
+            config_raw = self.host_binding.config_bytes() if self.host_binding else self.config_path.read_bytes()
+            config = self.parse_config(config_raw)
+            token = config.get("gateway", {}).get("auth", {}).get("token", "")
+            if not isinstance(token, str):
+                raise APIError("NATIVE_AUTH_REQUIRED", "Gateway SecretRef requires an explicit credential resolver")
+            scopes, device = self.challenge_device(token, challenge["payload"])
+            identifier = uuid.uuid4().hex
+            await self.ws.send_json({"type": "req", "id": identifier, "method": "connect", "params": {
+                "minProtocol": 4, "maxProtocol": 4,
+                "client": {"id": self.client_id, "version": self.client_version,
+                           "platform": sys.platform, "mode": self.client_mode},
+                "role": "operator", "scopes": scopes, "device": device, "caps": ["tool-events"],
+                "auth": {"token": token}, "locale": "en-US"}})
+            async def handshake():
+                while True:
+                    response = await self.ws.receive_json()
+                    if response.get("type") == "res" and response.get("id") == identifier:
+                        return response
+            response = await asyncio.wait_for(handshake(), 10)
+            if not response.get("ok"):
+                error = response.get("error") or {}
+                if enroll is not None:
+                    await self.ws.close()
+                    if await enroll(device, scopes, error):
+                        return False
+                raise APIError("NATIVE_AUTH_REQUIRED", "Gateway refused the adapter identity; pair or authorize it in OpenClaw",
+                    details={"nativeCode": str(error.get("code", "UNKNOWN"))[:80],
+                             "reason": str((error.get("details") or {}).get("code", "UNKNOWN"))[:80]})
+            hello = response.get("payload") or {}
+            if hello.get("protocol") != 4:
+                raise APIError("UNSUPPORTED_VERSION", "Gateway did not negotiate protocol 4")
+            native_version = hello.get("server", {}).get("version", "")
+            if self.expected_version and native_version != self.expected_version:
+                raise APIError("RUNTIME_MISMATCH", "Gateway version differs from the registered local package")
+            identifier = uuid.uuid4().hex
+            await self.ws.send_json({"type": "req", "id": identifier, "method": "config.get", "params": {}})
+            config_response = await asyncio.wait_for(handshake(), 10)
+            native_path = (config_response.get("payload") or {}).get("path")
+            if self.host_binding:
+                if not config_response.get("ok"):
+                    raise APIError("RUNTIME_MISMATCH", "Gateway did not confirm its configuration")
+                self.host_binding.confirm(config_response.get("payload") or {}, config_raw)
+                if self.host_binding.config_bytes() != config_raw:
+                    raise APIError("RUNTIME_MISMATCH", "Configuration changed during Gateway handshake")
+            elif not config_response.get("ok") or not isinstance(native_path, str) or Path(native_path).resolve() != self.config_path.resolve():
+                raise APIError("RUNTIME_MISMATCH", "Gateway does not confirm the registered configuration path")
+            self.hello = hello
+            self.session_observers.clear()
+            from ...core.runtime import CURRENT_WRITE_GUARD
+            guard = CURRENT_WRITE_GUARD.set(None)
             try:
-                self.ws = await self.session.ws_connect(self.url, origin=self.origin,
-                    heartbeat=20, max_msg_size=4 * 1024 * 1024)
-                challenge = await asyncio.wait_for(self.ws.receive_json(), 10)
-                if challenge.get("event") != "connect.challenge" or not isinstance(challenge.get("payload", {}).get("nonce"), str):
-                    raise APIError("NATIVE_PROTOCOL_ERROR", "Gateway did not send a supported challenge")
-                if self.host_binding:
-                    self.host_binding.read_config()
-                config_raw = self.host_binding.config_bytes() if self.host_binding else self.config_path.read_bytes()
-                config = self.parse_config(config_raw)
-                token = config.get("gateway", {}).get("auth", {}).get("token", "")
-                if not isinstance(token, str):
-                    raise APIError("NATIVE_AUTH_REQUIRED", "Gateway SecretRef requires an explicit credential resolver")
-                scopes, device = self.challenge_device(token, challenge["payload"])
-                identifier = uuid.uuid4().hex
-                await self.ws.send_json({"type": "req", "id": identifier, "method": "connect", "params": {
-                    "minProtocol": 4, "maxProtocol": 4,
-                    "client": {"id": self.client_id, "version": self.client_version,
-                               "platform": sys.platform, "mode": self.client_mode},
-                    "role": "operator", "scopes": scopes, "device": device, "caps": ["tool-events"],
-                    "auth": {"token": token}, "locale": "en-US"}})
-                async def handshake():
-                    while True:
-                        response = await self.ws.receive_json()
-                        if response.get("type") == "res" and response.get("id") == identifier:
-                            return response
-                response = await asyncio.wait_for(handshake(), 10)
-                if not response.get("ok"):
-                    error = response.get("error") or {}
-                    raise APIError("NATIVE_AUTH_REQUIRED", "Gateway refused the adapter identity; pair or authorize it in OpenClaw",
-                        details={"nativeCode": str(error.get("code", "UNKNOWN"))[:80],
-                                 "reason": str((error.get("details") or {}).get("code", "UNKNOWN"))[:80]})
-                hello = response.get("payload") or {}
-                if hello.get("protocol") != 4:
-                    raise APIError("UNSUPPORTED_VERSION", "Gateway did not negotiate protocol 4")
-                native_version = hello.get("server", {}).get("version", "")
-                if self.expected_version and native_version != self.expected_version:
-                    raise APIError("RUNTIME_MISMATCH", "Gateway version differs from the registered local package")
-                identifier = uuid.uuid4().hex
-                await self.ws.send_json({"type": "req", "id": identifier, "method": "config.get", "params": {}})
-                config_response = await asyncio.wait_for(handshake(), 10)
-                native_path = (config_response.get("payload") or {}).get("path")
-                if self.host_binding:
-                    if not config_response.get("ok"):
-                        raise APIError("RUNTIME_MISMATCH", "Gateway did not confirm its configuration")
-                    self.host_binding.confirm(config_response.get("payload") or {}, config_raw)
-                    if self.host_binding.config_bytes() != config_raw:
-                        raise APIError("RUNTIME_MISMATCH", "Configuration changed during Gateway handshake")
-                elif not config_response.get("ok") or not isinstance(native_path, str) or Path(native_path).resolve() != self.config_path.resolve():
-                    raise APIError("RUNTIME_MISMATCH", "Gateway does not confirm the registered configuration path")
-                self.hello = hello
-                self.session_observers.clear()
-                from ...core.runtime import CURRENT_WRITE_GUARD
-                guard = CURRENT_WRITE_GUARD.set(None)
+                self.reader = asyncio.create_task(self.read_loop())
+            finally:
+                CURRENT_WRITE_GUARD.reset(guard)
+            return True
+        except asyncio.CancelledError:
+            if self.ws:
                 try:
-                    self.reader = asyncio.create_task(self.read_loop())
-                finally:
-                    CURRENT_WRITE_GUARD.reset(guard)
-            except asyncio.CancelledError:
-                if self.ws:
-                    try:
-                        await asyncio.wait_for(self.ws.close(), 0.25)
-                    except asyncio.TimeoutError:
-                        pass
-                raise
-            except APIError:
-                if self.ws:
-                    await self.ws.close()
-                raise
-            except Exception as exc:
-                if self.ws:
-                    await self.ws.close()
-                raise APIError("NOT_READY", "Cannot connect to the configured Gateway", retryable=True) from exc
+                    await asyncio.wait_for(self.ws.close(), 0.25)
+                except asyncio.TimeoutError:
+                    pass
+            raise
+        except APIError:
+            if self.ws:
+                await self.ws.close()
+            raise
+        except Exception as exc:
+            if self.ws:
+                await self.ws.close()
+            raise APIError("NOT_READY", "Cannot connect to the configured Gateway", retryable=True) from exc
 
     async def retain_session(self, key, agent_id):
         async with self.session_lock:

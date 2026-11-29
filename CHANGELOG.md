@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.0.013 - 2026-11-29
+
+- Shared Host Chat can enroll its signed backend device on first use with OpenClaw 2026.7.1 through the optional Host pairing socket. No browser changes or disabled device checks are required. Install the Host helper before enabling the new Manager build.
+
 ## 1.0.012 - 2026-11-29
 
 - Keep Chat2 run receipt lookup available without a native Gateway RPC. Report the selected adapter's history limits and read multi-page SQLite-family session rosters without silently dropping older threads.
