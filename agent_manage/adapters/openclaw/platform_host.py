@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .host_binding import native_path
+from .upload_delivery import OpenClawUploadDelivery
 from .version import config_reader, implementation
 from ...core.errors import APIError
 from ...path_io import read_without_links
@@ -14,8 +15,9 @@ from ...path_io import read_without_links
 
 class OpenClawPlatformHost:
     profile_fields = {"gatewayUrl", "executable", "gatewaySocket", "nativeVersion",
-                      "gatewayOrigin", "gatewayOriginDomain", "configRevisionPin"}
+                      "gatewayOrigin", "gatewayOriginDomain", "configRevisionPin", "attachmentUploads"}
     shared_profile_fields = {"gatewayOriginDomain", "nativeVersion"}
+    shared_optional_profile_fields = {"attachmentUploads"}
 
     @staticmethod
     def shared_profile(profile, relay_root):
@@ -25,6 +27,10 @@ class OpenClawPlatformHost:
         self.instance = profile["instanceIdentify"]
         self.generation = profile["bindingId"]
         self.mount = mount
+        upload_enabled = profile.get("attachmentUploads", False)
+        if type(upload_enabled) is not bool:
+            raise ValueError("attachmentUploads must be a boolean")
+        self.upload_delivery = OpenClawUploadDelivery(mount / "attachments") if upload_enabled else None
         self.origin_domain = profile.get("gatewayOriginDomain")
         if ("gatewayOrigin" in profile) == ("gatewayOriginDomain" in profile):
             raise ValueError("Configure exactly one native Gateway Origin source")
@@ -103,6 +109,7 @@ class OpenClawPlatformHost:
             raise APIError("UNSUPPORTED", "Native OpenClaw version is not supported")
         adapter.gateway.unix_socket = self.gateway_socket
         adapter.gateway.paused = idle
+        adapter.upload_delivery = self.upload_delivery
 
     async def verify_grant(self, grant):
         await asyncio.to_thread(self.verify_native_origin)

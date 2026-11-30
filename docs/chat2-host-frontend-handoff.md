@@ -8,8 +8,7 @@ Reconnect with a new ticket and do not resend writes automatically.
 
 ## Attachments
 
-There is no HTTP upload, staging, chunk/commit call, reference ID, or independent
-upload expiry. Attach files inline on the existing WebSocket:
+Small attachments can be sent inline on the existing WebSocket:
 
 ```json
 {"type":"request","requestId":"transport-1","method":"runs.create","params":{
@@ -19,10 +18,10 @@ upload expiry. Attach files inline on the existing WebSocket:
 }}
 ```
 
-Limits: five items; 23 MiB of combined base64 text (17.25 MiB of original
+Inline limits: five items; 23 MiB of combined base64 text (17.25 MiB of original
 content), 24 MiB including JSON, 6 MiB per image. Supported declared types
 are PNG, JPEG, WebP, GIF, PDF and plain text. No data-URL prefix, local
-paths, remote URLs or video uploads. Invalid types and base64 are rejected
+paths, remote URLs or inline video uploads. Invalid types and base64 are rejected
 before dispatch; the native model may impose a lower limit.
 
 The local discovery addition is `capabilities.get {runtimeId}`. An authorized
@@ -31,6 +30,64 @@ instance grant returns the normal method catalog and an optional
 If an older deployment rejects discovery or omits the field, do not infer that
 the large limit is enabled. Use deployment configuration or keep conservative
 legacy limits. The gateway can be configured with a lower request limit.
+
+### Private binary upload
+
+On Manager 1.0.015 and later, enable the file picker path when the instance
+Chat's `capabilities.get` result includes
+`attachmentUploads:{"maxCount":50,"maxFileBytes":67108864,"maxTotalBytes":134217728,"supportsRelativePaths":true,"ttlSeconds":900}`.
+Prepare each file immediately before sending the turn. Use a plain filename
+or the browser folder selection's slash-delimited relative path.
+
+```json
+{"type":"request","requestId":"prepare-1","method":"attachments.prepare","params":{
+  "runtimeId":"instance","threadId":"thread_...","relativePath":"project/docs/notes.txt","sizeBytes":12
+}}
+```
+
+The normal response's `result` is `{attachmentId,uploadToken,expiresAt}`.
+`expiresAt` is Unix milliseconds. Resolve the public upload URL from `wsUrl`:
+convert `wss:` to `https:`, strip query and fragment, and append
+`/attachments/{attachmentId}` to the WSS pathname (trim a trailing slash).
+Send a `PUT` with `Authorization: Bearer <uploadToken>`,
+`Content-Type: application/octet-stream` and the file as the entire request
+body. Use `credentials: "omit"` and `redirect: "error"`. Success is HTTP
+`204 No Content` with no redirect. Files may be empty. The Manager checks the
+declared length and received length. There is no multipart, chunk, resume or
+download route.
+
+Include the returned IDs in `runs.create.params.attachmentIds`. This can coexist
+with the existing `attachments` field. Each field has its own limits. Binary
+files retain directory structure; ZIP contents are passed through unchanged.
+Paths must have at most 16 components, each at most 255 UTF-8 bytes, and at
+most 1024 UTF-8 bytes in total. Empty components, dot segments, backslashes,
+colons and non-printing characters are rejected. Files and directories cannot
+share the same path within a turn.
+
+User messages from `messages.list`, `messages.get` and `message.snapshot`
+exclude the native upload instructions and expose optional
+`attachments: [{"relativePath":"project/docs/notes.txt"}]`. This is display
+metadata only. It contains no upload IDs, tokens, native filesystem paths or
+download references. Reopening the thread reads the filenames from its stored
+message. If the native history RPC clipped the manifest, names may require a
+full message read. A share built from these projected user messages receives
+the original text and relative names.
+
+For a lost PUT response, retry the same file and token on the same authorized
+connection. After a completed PUT, the same valid token returns 204 and keeps
+the original bytes. An expired, revoked or restarted upload can be prepared
+again. A staged ID can be submitted on a fresh connection for the same
+principal, runtime generation, Agent and thread until it expires. Manager
+restarts clear pending IDs. Query `runs.lookup` to resolve an uncertain send.
+An exact retry using the same `clientRequestId` and identical parameters
+returns the same durable Operation. An accepted Operation can subsequently
+fail with `ATTACHMENT_UNAVAILABLE` if a reference was missing, expired or out
+of scope. Once failure is confirmed, prepare new IDs and submit a new
+`clientRequestId`. Do not send the upload token in `runs.create` or log it.
+
+The public route and CORS are Edge/Host responsibilities. Follow the
+[Host setup contract](v1-shared-host.md#chat2-binary-upload-deployment) before
+enabling the capability for an instance.
 
 Keep `clientRequestId` stable for the same exact payload. The initial success
 is an Operation acceptance, not proof that the message reached OpenClaw.

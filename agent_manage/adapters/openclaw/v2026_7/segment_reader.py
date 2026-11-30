@@ -696,6 +696,12 @@ class SegmentReader:
         if with_statistics:
             message["statistics"] = statistics
         if pending is not None:
+            from ..upload_message import project_upload_message
+
+            message.pop("_uploadAttachments", None)
+            message, attachments = project_upload_message(message)
+            if attachments:
+                message["_uploadAttachments"] = attachments
             key = message.get("idempotencyKey")
             if raw.get("id") == message["id"] and message.get("role") == "user" and isinstance(key, str) and len(key) <= 261:
                 row["inputKey"] = key
@@ -948,7 +954,9 @@ class SegmentReader:
                 count = len(dumps(message, pretty=True).encode())
                 if count > PAGE_BYTES / 2:
                     statistics = {"statistics": message["statistics"]} if self.input.get("includeMessageStatistics") else {}
+                    attachment_names = {"_uploadAttachments": message["_uploadAttachments"]} if "_uploadAttachments" in message else {}
                     message = {"id": self.identifier(row), "role": row["role"] or "system", "timestamp": row["timestamp"], "content": [],
+                               **attachment_names,
                                **statistics,
                                "__openclaw": {"id": self.identifier(row), "truncated": True, "reason": "full_message_reference"}, "fullMessageRef": self.message_ref(row, view, omit_thinking)}
                     count = len(dumps(message, pretty=True).encode())

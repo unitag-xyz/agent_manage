@@ -60,7 +60,8 @@ METHODS = {
     "messages.list": Method(False, "thread", ("threadId", "segmentId"), ("edge", "limit", "cursor", "view", "omitThinking")),
     "messages.get": Method(False, "thread", ("threadId", "segmentId", "messageId"), ("ref",)),
     "resources.get": Method(False, "resource", ("resourceId",), ("offset", "length")),
-    "runs.create": Method(True, "thread", ("threadId", "message", "expectedCurrentSegmentId"), ("attachments",)),
+    "attachments.prepare": Method(False, "thread", ("threadId", "relativePath", "sizeBytes")),
+    "runs.create": Method(True, "thread", ("threadId", "message", "expectedCurrentSegmentId"), ("attachments", "attachmentIds")),
     "runs.get": Method(False, "run", ("runId",)),
     "runs.lookup": Method(False, "thread", ("threadId", "clientRequestId")),
     "runs.cancel": Method(True, "run", ("runId",)),
@@ -79,7 +80,7 @@ INSTANCE_CHAT_ADDITIONS = frozenset({
     "threads.thinking.get", "threads.thinking.update",
     "usage.status", "usage.cost", "sessions.usage", "sessions.usage.timeseries", "sessions.usage.logs",
     "commands.list", "tasks.list", "tasks.get", "tasks.cancel", "threads.delete", "threads.reset",
-    "sessions.subscribe", "sessions.unsubscribe", "resources.get",
+    "sessions.subscribe", "sessions.unsubscribe", "resources.get", "attachments.prepare",
 })
 
 FUTURE_METHODS = ("targets.register", "environments.create", "runtimes.install", "projects.list",

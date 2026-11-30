@@ -9,6 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from ..adapters.base import ObservedNativeRuns, RuntimeAdapter
+from . import attachment_uploads
 from .auth import LeaseAuthority
 from .contracts import METHODS, schema
 from .errors import APIError
@@ -145,9 +146,11 @@ class Service:
             operation = self.store.operation(params["operationId"], lease.context, runtime)
             return self.auth.authorize(lease, method, runtime, operation["agentId"], runtime_wide=operation["agentId"] is None)
         adapter = self.adapter(runtime) if runtime else None
-        agent = adapter.resolve_scope(method, params) if adapter else None
+        scope_method = "runs.create" if method == "attachments.prepare" else method
+        agent = adapter.resolve_scope(scope_method, params) if adapter else None
         lease = self.auth.authorize(lease, method, runtime, agent, runtime_wide=spec.scope == "runtime"
-                                    or method == "runs.create" and bool(params.get("attachments")))
+                                    or method == "attachments.prepare"
+                                    or method == "runs.create" and bool(params.get("attachments") or params.get("attachmentIds")))
         if method == "runs.cancel" and getattr(adapter, "instance_chat", False):
             run = self.store.get(params["runId"], kind="run", runtime=runtime)
             operation_id = run["data"].get("operationId")
@@ -221,6 +224,17 @@ class Service:
             if (type(params.get("offset")) is not int or not 0 <= params["offset"] <= (1 << 53) - 1
                     or type(params.get("length")) is not int or not 1 <= params["length"] <= 128 * 1024):
                 raise APIError("INVALID_ARGUMENT", "Expected offset and length up to 128 KiB")
+        if method == "attachments.prepare":
+            attachment_uploads.relative_path(params["relativePath"])
+            size = params["sizeBytes"]
+            if type(size) is not int or not 0 <= size <= attachment_uploads.MAX_FILE_BYTES:
+                raise APIError("INVALID_ARGUMENT", "Invalid attachment sizeBytes")
+        if method == "runs.create" and "attachmentIds" in params:
+            identifiers = params["attachmentIds"]
+            if (not isinstance(identifiers, list) or len(identifiers) > attachment_uploads.MAX_COUNT
+                    or any(not isinstance(item, str) or not attachment_uploads.UPLOAD_ID.fullmatch(item) for item in identifiers)
+                    or len(identifiers) != len(set(identifiers))):
+                raise APIError("INVALID_ARGUMENT", "Invalid attachmentIds")
         if method == "runs.create" and "attachments" in params:
             import base64
             attachments = params["attachments"]
@@ -263,7 +277,7 @@ class Service:
             raise APIError("INVALID_ARGUMENT", "Unknown message projection")
         return method, params
 
-    async def dispatch(self, lease, request):
+    async def dispatch(self, lease, request, *, uploads=None):
         started = time.monotonic()
         request_id = request.get("requestId") if isinstance(request, dict) else None
         method = None
@@ -281,6 +295,8 @@ class Service:
                     if not release_attachment_slot:
                         raise APIError("BUSY", "Large attachment capacity reached", retryable=True)
                 adapter = self.adapter(params["runtimeId"])
+                if params.get("attachmentIds") and not self.uploads_allowed(uploads, adapter, lease):
+                    raise APIError("UNSUPPORTED", "Binary uploads are unavailable for this Chat connection")
                 agent = adapter.resolve_scope(method, params) if METHODS[method].scope != "runtime" else None
                 thread = params.get("threadId")
                 if method == "runs.cancel":
@@ -288,7 +304,7 @@ class Service:
                 operation, created = self.store.claim(lease.context, params["runtimeId"], method, params["clientRequestId"], params,
                                                      agent_id=agent, thread_id=thread)
                 if created:
-                    task = asyncio.create_task(self.execute(operation["operationId"], lease, method, params))
+                    task = asyncio.create_task(self.execute(operation["operationId"], lease, method, params, uploads=uploads))
                     self.tasks.add(task)
                     task.add_done_callback(self.tasks.discard)
                     if release_attachment_slot:
@@ -296,7 +312,7 @@ class Service:
                         release_attachment_slot = False
                 result = operation
             else:
-                result = await self.read(lease, method, params)
+                result = await self.read(lease, method, params, uploads=uploads)
             # Recheck even if expiry/revocation happened while native I/O was in flight.
             lease = self.authorize(lease, method, params)
             return {"requestId": request_id, "ok": True, "result": result, "authContext": lease.public(),
@@ -332,13 +348,19 @@ class Service:
         LOG.error("native operation failed type=%s", type(exc).__name__)
         return APIError("OPERATION_FAILED", "Native operation failed; inspect protected host logs and backups")
 
-    async def execute(self, operation_id, lease, method, params):
+    async def execute(self, operation_id, lease, method, params, *, uploads=None):
         guard_token = CURRENT_WRITE_GUARD.set(lambda: self.authorize(lease, method, params))
         try:
             self.authorize(lease, method, params)
             self.store.finish(operation_id, "running")
             adapter = self.adapter(params["runtimeId"])
-            result = await adapter.invoke(method, {**params, "_operationId": operation_id})
+            native_params = {**params, "_operationId": operation_id}
+            if method == "runs.create" and params.get("attachmentIds"):
+                agent = adapter.resolve_scope(method, params)
+                with uploads.sources(lease, adapter, params, agent) as sources:
+                    result = await adapter.invoke(method, {**native_params, "_attachmentSources": sources})
+            else:
+                result = await adapter.invoke(method, native_params)
             result = safe_result(result)
             if len(canonical(result).encode()) > 1024 * 1024:
                 raise APIError("RESULT_TOO_LARGE", "Command completed but result exceeds the metadata budget")
@@ -351,7 +373,16 @@ class Service:
         finally:
             CURRENT_WRITE_GUARD.reset(guard_token)
 
-    async def read(self, lease, method, params):
+    @staticmethod
+    def uploads_allowed(uploads, adapter, lease):
+        return (uploads is not None and lease.context.get("platformInstanceChat") is True
+                and adapter.supported and getattr(adapter, "instance_chat", False)
+                and getattr(adapter, "host_isolation", None) is not None
+                and getattr(adapter, "upload_delivery", None) is not None
+                and ("*" in lease.context["actions"] or
+                     {"attachments.prepare", "runs.create"}.issubset(lease.context["actions"])))
+
+    async def read(self, lease, method, params, *, uploads=None):
         if method == "system.info":
             from .. import __version__
             return {"apiVersion": "1.0", "implementationVersion": __version__, "epoch": self.epoch,
@@ -367,6 +398,10 @@ class Service:
                     "lifecycleOwner": "external"} for adapter in allowed}.values())}
             return {"items": [{"targetId": identifier, "kind": "local"} for identifier in sorted({adapter.registration.get("targetId", "local") for adapter in allowed})]}
         adapter = self.adapter(params["runtimeId"])
+        if method == "attachments.prepare":
+            if not self.uploads_allowed(uploads, adapter, lease) or not adapter.upload_delivery.available():
+                raise APIError("UNSUPPORTED", "Binary uploads are unavailable for this Chat connection")
+            return uploads.prepare(self, lease, adapter, params)
         if method == "capabilities.get":
             result = adapter.capabilities()
             for action, value in result["methods"].items():
@@ -380,6 +415,15 @@ class Service:
                     "maxBase64Bytes": MAX_INLINE_ATTACHMENT_BASE64, "maxImageBytes": policy.max_image_bytes,
                     "maxRequestBytes": MAX_ATTACHMENT_REQUEST,
                     "mimeTypes": [*policy.image_types, *policy.file_types]}
+            upload_supported = self.uploads_allowed(uploads, adapter, lease) and adapter.upload_delivery.available()
+            run_ready = result["methods"].get("runs.create", {}).get("readiness") == "ready"
+            result["methods"]["attachments.prepare"] = {
+                "support": "adapted" if upload_supported else "unsupported",
+                "readiness": "ready" if upload_supported and run_ready else "unavailable",
+                "authorized": "*" in lease.context["actions"] or "attachments.prepare" in lease.context["actions"],
+            }
+            if upload_supported and run_ready:
+                result["attachmentUploads"] = dict(attachment_uploads.CAPABILITY)
             return result
         if method == "runtimes.get":
             return self.runtime_info(adapter)

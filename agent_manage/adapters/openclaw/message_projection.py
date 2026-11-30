@@ -2,11 +2,15 @@
 import hashlib
 from ...core.store import canonical
 from .message_fields import millis, preview_arguments
+from .upload_message import project_upload_message
 
 
-def message_dto(raw, *, thread_id, segment_id, projection, register_resource, revision=None):
+def message_dto(raw, *, thread_id, segment_id, projection, register_resource, revision=None, upload_attachments=None):
     native_id = raw.get("id") or raw.get("__openclaw", {}).get("id")
     identifier = str(native_id or hashlib.sha256(canonical(raw).encode()).hexdigest())
+    revision = revision or hashlib.sha256(canonical(raw).encode()).hexdigest()
+    if upload_attachments is None:
+        raw, upload_attachments = project_upload_message(raw)
     blocks = raw.get("content") or []
     if isinstance(blocks, str):
         blocks = [{"type": "text", "text": blocks}]
@@ -46,9 +50,11 @@ def message_dto(raw, *, thread_id, segment_id, projection, register_resource, re
                             "code": "MEDIA_PENDING_HISTORY", "text": "Media requires an authorized history reference"})
     result = {"id": identifier, "threadId": thread_id, "segmentId": segment_id,
               "role": "tool" if raw.get("role") in ("toolResult", "function") else raw.get("role", "system"),
-              "timestamp": millis(raw.get("timestamp")), "revision": revision or hashlib.sha256(canonical(raw).encode()).hexdigest(),
+              "timestamp": millis(raw.get("timestamp")), "revision": revision,
               "content": content, "projection": projection, "generationState": "unknown",
               "completeness": "reference" if raw.get("fullMessageRef") else "complete"}
     if raw.get("fullMessageRef"):
         result["fullMessageRef"] = raw["fullMessageRef"]
+    if upload_attachments:
+        result["attachments"] = upload_attachments
     return result

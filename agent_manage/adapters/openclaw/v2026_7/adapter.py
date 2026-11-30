@@ -91,7 +91,7 @@ class OpenClawAdapter(OpenClawRuntime):
             mappings.append(("resource", native, data))
             return self.store.object_id("resource", self.runtime_id, native)
         dto = message_dto(message, thread_id=params["threadId"], segment_id=params["segmentId"], projection=projection,
-                          register_resource=register, revision=revision)
+                          register_resource=register, revision=revision, upload_attachments=message.get("_uploadAttachments"))
         dto["statistics"] = message.get("statistics")
         if message.get("fullMessageRef"):
             dto["fullMessageRef"] = {"method": "messages.get", "params": {"runtimeId": self.runtime_id,

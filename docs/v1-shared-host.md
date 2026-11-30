@@ -169,3 +169,52 @@ ticket enforcement. No paid model call, deployment or publication is implied.
 
 The local source freeze is recorded in
 [`v1-shared-host-source-manifest.json`](v1-shared-host-source-manifest.json).
+
+## Chat2 binary upload deployment
+
+Enable only after the public route and runtime volume are ready.
+
+1. Edge accepts `PUT <public Chat2 WSS pathname>/attachments/{attachmentId}`
+   at the same HTTPS host as the WSS URL. Derive the runtime from the existing
+   Chat route. Forward the raw body and `Authorization: Bearer` with a
+   64 MiB request limit and an upload timeout of at least 120 seconds. Reject
+   encoded request bodies before forwarding. Disable redirects and caching.
+   For cross-origin Chat, answer OPTIONS for the
+   configured Chat frontend origins and allow `PUT` and headers
+   `Authorization, Content-Type`. Return CORS headers on success and failure.
+2. The trusted Host resolves the current placement and forwards to
+   `PUT /v1/platform/ws/attachments/{attachmentId}` on Manager's private
+   Unix socket. Overwrite `X-Chat-Runtime-Id` and `X-Chat-Binding-Id` from that
+   placement. Strip `Origin` at the private boundary. Do not record bearer
+   tokens or bodies in proxy logs. Manager rechecks the originating Chat
+   grant, thread ownership and binding on upload. VPSManagement can keep the
+   current `chat.instance` ticket exchange.
+3. Provision a dedicated directory at `<mountRoot>/attachments` for the
+   current binding. It must be writable by Manager, owned by its effective
+   UID, and have mode `0711` beneath deployment-owned, non-writable-by-tenant,
+   link-free parents. Mount the same directory read-only for the intended
+   runtime at `/home/node/.openclaw/chat2-attachments`. Keep it outside every
+   public document root. Verify the native Agent's tool execution namespace
+   can read that native path, including sandbox mounts where applicable.
+   Do not reuse the backing directory across runtimes or binding generations.
+4. Set `"attachmentUploads": true` in the trusted OpenClaw binding when
+   provisioning that generation (or in the single-container
+   `platformSandbox` profile). The field is optional and defaults to false.
+   Old profiles and old Chat clients continue to use inline attachments.
+   Confirm discovery, a browser PUT and a real Agent file read through the
+   production route before enabling broadly.
+
+Pending files are anonymous in Manager private state. The store admits up to
+256 pending IDs and 512 MiB across the service, with per-principal limits of
+100 IDs and 256 MiB. On a send the adapter atomically prepares a private,
+randomly named directory for that run in the runtime mount. The model
+receives a file list with container paths appended to the native user message.
+The manifest remains in the raw native transcript. Chat2 history and live user
+messages expose only relative names as display metadata. There is no
+container-wide or public file API. Isolation among native processes relies on
+the runtime's own filesystem policy. Use isolated runtimes for mutually
+untrusted accounts.
+
+Each runtime volume has a Manager limit of 128 delivered batches and 512 MiB.
+Batches become eligible for deletion after 24 hours and are cleaned on the
+next delivery. Host should remove the volume when the generation is retired.

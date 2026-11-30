@@ -2,11 +2,13 @@ import asyncio
 import base64
 import copy
 import hashlib
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
 import time
+import zipfile
 from unittest.mock import AsyncMock, Mock, patch
 
 from agent_manage.core.errors import APIError
@@ -175,6 +177,194 @@ class HostBindingTest(unittest.IsolatedAsyncioTestCase):
         history("first", native + ":user")
         self.assertIsNone(a.store.lookup("run", "one", native)["data"].get("triggerMessageId"))
         a.publish.assert_not_awaited()
+
+    async def test_chat2_binary_upload_to_openclaw(self):
+        from agent_manage.core.attachment_uploads import CAPABILITY
+        from agent_manage.adapters.openclaw.upload_delivery import NATIVE_ROOT
+        from agent_manage.platform_runtime import PlatformRuntimePool
+
+        self.registration()
+        root = self.root / "one"
+        delivery = root / "attachments"
+        delivery.mkdir()
+        delivery.chmod(0o711)
+        sessions = root / "config/agents/main/sessions"
+        sessions.mkdir(parents=True)
+        (sessions / "sessions.json").write_text(json.dumps({
+            "agent:main:upload": {"updatedAt": 2}, "agent:main:other": {"updatedAt": 1}}))
+        generation = "a" * 64
+        pool = PlatformRuntimePool(self.root / "uploads-ledger", "agent-manager", {
+            "instanceIdentify": "one", "bindingId": generation, "mountRoot": str(root),
+            "gatewayOrigin": "https://local-chat.invalid", "attachmentUploads": True})
+        runner = web.AppRunner(create_app(self.service(), pool))
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        socket_path = str(self.root / "uploads.sock")
+        await web.UnixSite(runner, socket_path).start()
+
+        def connect_gateway(gateway):
+            gateway.hello = {"features": {"methods": ["chat.send"]}}
+
+        with (patch("agent_manage.adapters.openclaw.factory.detect_version", return_value="2026.7.1-2"),
+              patch("agent_manage.adapters.openclaw.gateway.Gateway.connect", autospec=True, side_effect=connect_gateway),
+              patch("agent_manage.adapters.openclaw.gateway.Gateway.call", new_callable=AsyncMock, return_value={}) as native,
+              patch("agent_manage.adapters.openclaw.gateway.Gateway.retain_session", new_callable=AsyncMock,
+                    return_value=(None, "upload-observer"))):
+            async with ClientSession(connector=UnixConnector(path=socket_path)) as client:
+                async def chat(subject):
+                    ws = await client.ws_connect("http://manager/v1/platform/ws")
+                    await ws.send_json({"type": "platform.bind", "runtimeId": "one", "bindingId": generation})
+                    await ws.send_json({"type": "auth", "ticket": "b" * 64})
+                    self.assertEqual("platform.redeem", (await ws.receive_json(timeout=3))["type"])
+                    await ws.send_json({"type": "platform.grant", "runtimeId": "one", "bindingId": generation,
+                        "issuer": "dola", "subject": subject, "tenantId": "tenant", "agentIdentify": "product",
+                        "nativeAgentId": "main", "installationId": "install", "actions": ["chat.instance"],
+                        "expiresAt": int(time.time() * 1000) + 60_000})
+                    hello = await ws.receive_json(timeout=3)
+                    self.assertEqual("hello", hello["type"], hello)
+                    return ws
+
+                async def rpc(ws, method, **params):
+                    await ws.send_json({"type": "request", "requestId": method, "method": method,
+                                        "params": {"runtimeId": "one", **params}})
+                    return await ws.receive_json(timeout=3)
+
+                async def operation(ws, response):
+                    self.assertTrue(response["ok"], response)
+                    for _ in range(50):
+                        reply = await rpc(ws, "operations.get", operationId=response["result"]["operationId"])
+                        self.assertTrue(reply["ok"], reply)
+                        if reply["result"]["status"] not in ("accepted", "running"):
+                            return reply["result"]
+                        await asyncio.sleep(.01)
+                    self.fail("Operation did not settle")
+
+                async with await chat("owner") as owner, await chat("other-account") as intruder:
+                    capabilities = await rpc(owner, "capabilities.get")
+                    self.assertEqual(CAPABILITY, capabilities["result"]["attachmentUploads"])
+                    self.assertEqual("inline", capabilities["result"]["attachments"]["mode"])
+                    delivery.chmod(0o700)
+                    self.assertNotIn("attachmentUploads", (await rpc(owner, "capabilities.get"))["result"])
+                    delivery.chmod(0o711)
+                    target = next(iter(pool.services.values())).adapter("one")
+                    agent = target.agents()[0]["agentId"]
+                    thread = target.register_thread(agent, "agent:main:upload")
+                    another = target.register_thread(agent, "agent:main:other")
+                    with io.BytesIO() as archive:
+                        with zipfile.ZipFile(archive, "w") as zipped:
+                            zipped.writestr("source.txt", b"z" * 1024 * 1024)
+                        content = archive.getvalue()
+                    for name in ("/tmp/file", "folder/../x", "folder//x", "folder\\x", "folder/."):
+                        rejected = await rpc(owner, "attachments.prepare", threadId=thread,
+                                             relativePath=name, sizeBytes=len(content))
+                        self.assertEqual("INVALID_ARGUMENT", rejected["error"]["code"], rejected)
+                    prepared = await rpc(owner, "attachments.prepare", threadId=thread,
+                                         relativePath="project/assets/source.zip", sizeBytes=len(content))
+                    self.assertTrue(prepared["ok"], prepared)
+                    upload = prepared["result"]
+                    self.assertGreater(upload["expiresAt"], int(time.time() * 1000) + 890_000)
+                    identifier = upload["attachmentId"]
+                    endpoint = "http://manager/v1/platform/ws/attachments/" + identifier
+                    headers = {"Content-Type": "application/octet-stream", "X-Chat-Runtime-Id": "one",
+                               "X-Chat-Binding-Id": generation, "Authorization": "Bearer " + upload["uploadToken"]}
+                    async with client.put(endpoint, headers={**headers, "X-Chat-Binding-Id": "c" * 64},
+                                          data=io.BytesIO(content)) as response:
+                        self.assertEqual(401, response.status)
+                    async with client.put(endpoint, headers={**headers, "X-Chat-Runtime-Id": "two"},
+                                          data=io.BytesIO(content)) as response:
+                        self.assertEqual(401, response.status)
+                    async with client.put(endpoint, headers=headers, data=io.BytesIO(content + b"x")) as response:
+                        self.assertEqual(413, response.status)
+                    for data in (content, b"x" * len(content)):
+                        async with client.put(endpoint, headers=headers, data=io.BytesIO(data), allow_redirects=False) as response:
+                            self.assertEqual(204, response.status, await response.text())
+                    self.assertEqual([], list(delivery.iterdir()))
+                    params = {"threadId": thread, "message": "Inspect the archive", "expectedCurrentSegmentId": None,
+                              "attachmentIds": [identifier], "clientRequestId": "send-once",
+                              "attachments": [{"type": "image", "mimeType": "image/png", "fileName": "small.png",
+                                               "content": "aGVsbG8="}]}
+                    for ws, attempt in ((intruder, params), (owner, {**params, "threadId": another,
+                                                                    "clientRequestId": "wrong-thread"})):
+                        denied = await operation(ws, await rpc(ws, "runs.create", **attempt))
+                        self.assertEqual(("failed", "ATTACHMENT_UNAVAILABLE"), (denied["status"], denied["error"]["code"]))
+                    self.assertNotIn("chat.send", [call.args[0] for call in native.await_args_list])
+
+                    accepted = await rpc(owner, "runs.create", **params)
+                    done = await operation(owner, accepted)
+                    self.assertEqual("completed", done["status"], done)
+                    replay = await rpc(owner, "runs.create", **params)
+                    self.assertEqual(done["operationId"], replay["result"]["operationId"])
+                    sends = [call.args[1] for call in native.await_args_list if call.args[0] == "chat.send"]
+                    self.assertEqual(1, len(sends))
+                    self.assertEqual(params["attachments"], sends[0]["attachments"])
+                    reference, = json.loads(sends[0]["message"].splitlines()[-1])
+                    self.assertEqual("project/assets/source.zip", reference["relativePath"])
+                    runtime_path = Path(reference["path"]).relative_to(NATIVE_ROOT)
+                    self.assertEqual(content, (delivery / runtime_path).read_bytes())
+                    self.assertEqual([delivery / runtime_path], [path for path in delivery.rglob("*") if path.is_file()])
+                    self.assertNotIn(str(self.root), sends[0]["message"])
+                    self.assertNotIn(upload["uploadToken"], sends[0]["message"])
+
+                    text = sends[0]["message"]
+                    manifest = text[len(params["message"]):]
+                    native_message = {"role": "user", "content": [
+                        {"type": "text", "text": text[:25]},
+                        {"type": "text", "text": text[25:]},
+                    ]}
+                    physical = "11111111-2222-4333-8444-555555555555"
+                    (sessions / "sessions.json").write_text(json.dumps({"agent:main:upload": {
+                        "sessionId": physical, "updatedAt": 3,
+                        "sessionFile": f"/home/node/.openclaw/agents/main/sessions/{physical}.jsonl",
+                    }}))
+                    large = {"role": "user", "content": "x" * 180000 + manifest}
+                    (sessions / f"{physical}.jsonl").write_text("".join(json.dumps({
+                        "type": "message", "id": mid, "parentId": parent, "message": value,
+                    }) + "\n" for mid, parent, value in (("user-upload", None, native_message), ("large", "user-upload", large))))
+                    segment = target.segment_id(thread, physical)
+                    public_attachments = [{"relativePath": "project/assets/source.zip"}]
+                    async with await chat("owner") as reconnected:
+                        page = await rpc(reconnected, "messages.list", threadId=thread, segmentId=segment, limit=2)
+                        self.assertTrue(page["ok"], page)
+                        row, large_ref = page["result"]["items"]
+                        self.assertEqual(public_attachments, large_ref["attachments"])
+                        self.assertEqual("reference", large_ref["completeness"])
+                        full = await rpc(reconnected, "messages.get", threadId=thread, segmentId=segment, messageId=row["id"])
+                        self.assertTrue(full["ok"], full)
+
+                    with patch.object(target, "publish", new_callable=AsyncMock) as publish:
+                        await target.native_event({"event": "chat", "payload": {
+                            "state": "delta", "seq": 1, "sessionKey": "agent:main:upload",
+                            "runId": sends[0]["idempotencyKey"], "message": {**native_message, "id": row["id"]},
+                        }})
+                    live, = [call.args[2]["message"] for call in publish.await_args_list
+                             if call.args[2]["type"] == "message.snapshot"]
+                    for projected in (row, full["result"]["message"], live):
+                        self.assertEqual(public_attachments, projected["attachments"])
+                        self.assertEqual(params["message"], "".join(block["text"] for block in projected["content"]))
+                        self.assertNotIn(NATIVE_ROOT, json.dumps(projected))
+                        self.assertNotIn(identifier, json.dumps(projected))
+
+    def test_chat2_projection_hides_clipped_upload_manifest(self):
+        from agent_manage.adapters.openclaw.message_projection import message_dto
+        from agent_manage.adapters.openclaw.upload_message import HEADER, NATIVE_ROOT, native_upload_message
+
+        path = NATIVE_ROOT + "/1796030000-12-" + "a" * 32 + "/project/notes.txt"
+        wrapped = native_upload_message("Inspect this file", [{"relativePath": "project/notes.txt", "path": path}])
+
+        def project(text):
+            return message_dto({"id": "user-upload", "role": "user", "content": text},
+                               thread_id="thread", segment_id="segment", projection={"omitThinking": False},
+                               register_resource=lambda _: None)
+
+        for cutoff in (wrapped.index(NATIVE_ROOT) + len(NATIVE_ROOT), wrapped.index(path) + len(path)):
+            clipped = project(wrapped[:cutoff])
+            self.assertEqual("Inspect this file", clipped["content"][0]["text"])
+            self.assertNotIn("attachments", clipped)
+        quoted = "What does this mean?\n\n" + HEADER + "An ordinary example."
+        self.assertEqual(quoted, project(quoted)["content"][0]["text"])
+        full = project(wrapped)
+        self.assertEqual([{"relativePath": "project/notes.txt"}], full["attachments"])
+        self.assertNotIn(NATIVE_ROOT, json.dumps(full))
 
     async def test_owner_sidebar_and_agent_switch_share_a_single_platform_socket(self):
         from agent_manage.platform_runtime import PlatformRuntimePool

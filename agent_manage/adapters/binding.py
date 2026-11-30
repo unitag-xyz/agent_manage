@@ -28,6 +28,7 @@ def read_engine_binding(path, runtime):
     except ValueError:
         return None
     required = {"instanceIdentify", "bindingId", "mountRoot"} | factory.shared_profile_fields
-    if value.keys() - {"engine"} != required:
+    optional = {"engine", *getattr(factory, "shared_optional_profile_fields", ())}
+    if not required <= value.keys() or value.keys() - required - optional:
         return None
     return value

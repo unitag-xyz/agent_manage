@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 from ... import __version__
+from ...core.attachment_uploads import disk_io
 from ...core.contracts import METHODS, FUTURE_METHODS
 from ...core.errors import APIError
 from ...core.store import canonical, now_ms
@@ -20,6 +21,7 @@ from .input_triggers import InputTriggers, event_evidence
 from .local_management_api import invoke_local_management, register_secrets
 from .message_projection import message_dto
 from .thread_titles import enrich_titles, project_titles
+from .upload_message import native_upload_message
 
 NATIVE = {"threads.create": "sessions.create", "threads.reset": "sessions.reset",
           "threads.update": "sessions.patch", "threads.models.update": "sessions.patch", "threads.delete": "sessions.delete",
@@ -52,6 +54,7 @@ class OpenClawRuntime(RuntimeAdapter):
     engine = "openclaw"
     supported = True
     inline_attachments = None
+    upload_delivery = None
     codex_supported = False
     supports_transcripts = False
 
@@ -814,6 +817,12 @@ class OpenClawRuntime(RuntimeAdapter):
                                details={"currentSegmentId": current_segment})
             if CURRENT_WRITE_GUARD.get():
                 CURRENT_WRITE_GUARD.get()()
+            message = params["message"]
+            if sources := params.get("_attachmentSources"):
+                if self.upload_delivery is None:
+                    raise APIError("UNSUPPORTED", "Runtime attachment volume is not configured")
+                files = await disk_io(self.upload_delivery.deliver, sources)
+                message = native_upload_message(message, files)
             native_id = uuid.uuid4().hex
             native_key = self.native_key(thread)
             config_hash = hashlib.sha256(self.host_binding.config_bytes() if self.host_binding else self.context.config_path.read_bytes()).hexdigest()
@@ -842,7 +851,7 @@ class OpenClawRuntime(RuntimeAdapter):
                 self.release_run_observer(native_id)
                 raise
             try:
-                response = await self.gateway.call("chat.send", {"sessionKey": native_key, "message": params["message"],
+                response = await self.gateway.call("chat.send", {"sessionKey": native_key, "message": message,
                     "deliver": False, "idempotencyKey": native_id, **({"attachments": params["attachments"]} if "attachments" in params else {})},
                     **({"expected_socket": observer[0]} if observer is not None else {}))
             except APIError as exc:

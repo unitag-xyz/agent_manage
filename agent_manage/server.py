@@ -14,6 +14,7 @@ from pathlib import Path
 from aiohttp import web, WSMsgType
 
 from . import __version__
+from .core.attachment_uploads import AttachmentUploads, CHUNK_BYTES
 from .core.errors import APIError
 from .core.service import MAX_ATTACHMENT_REQUEST, Service
 from .core.store import canonical
@@ -44,6 +45,8 @@ def create_app(service, platform_pool=None, platform_release=None):
     from .platform_runtime import SharedPlatformRuntimePool
     shared = isinstance(platform_pool, SharedPlatformRuntimePool)
     http_slots, media_slots, websocket_slots = asyncio.Semaphore(8), asyncio.Semaphore(4), asyncio.Semaphore(64)
+    uploads = AttachmentUploads(service.store.path.parent) if platform_pool is not None else None
+    upload_slots = asyncio.Semaphore(4)
 
     @asynccontextmanager
     async def admitted(slots):
@@ -151,6 +154,33 @@ def create_app(service, platform_pool=None, platform_release=None):
     async def platform_websocket(request):
         async with admitted(websocket_slots):
             return await websocket_session(request, platform=True)
+
+    async def platform_attachment(request):
+        try:
+            entry = uploads.authorize_upload(
+                request.match_info["identifier"], request.headers.get("Authorization"),
+                request.headers.get("X-Chat-Runtime-Id"), request.headers.get("X-Chat-Binding-Id"),
+            )
+            if request.query or request.headers.get("Content-Type") != "application/octet-stream" or request.headers.get("Content-Encoding"):
+                raise APIError("INVALID_ARGUMENT", "Use a raw application/octet-stream request")
+            if request.content_length is not None and request.content_length != entry.size:
+                raise APIError("REQUEST_TOO_LARGE" if request.content_length > entry.size else "INVALID_ARGUMENT",
+                               "Attachment size differs from the declared size")
+            async with admitted(upload_slots):
+                await asyncio.wait_for(uploads.stage(entry, request.content.iter_chunked(CHUNK_BYTES)), timeout=120)
+            return web.Response(status=204)
+        except asyncio.TimeoutError:
+            error, status = APIError("UPLOAD_TIMEOUT", "Attachment upload timed out", retryable=True), 408
+        except OSError:
+            error, status = APIError("ATTACHMENT_UPLOAD_FAILED", "Temporary attachment storage is unavailable", retryable=True), 503
+        except APIError as exc:
+            error = exc
+            status = {"UNAUTHENTICATED": 401, "FORBIDDEN": 403, "REQUEST_TOO_LARGE": 413,
+                      "RUNTIME_MISMATCH": 409, "BUSY": 429}.get(exc.code, 400)
+        response = web.json_response({"ok": False, "error": error.payload()}, status=status)
+        if not request.content.at_eof():
+            response.force_close()
+        return response
 
     async def platform_readiness(request):
         async with admitted(http_slots):
@@ -297,7 +327,7 @@ def create_app(service, platform_pool=None, platform_release=None):
                     remove_subscription(scope)
                     response = {"requestId": frame["requestId"], "ok": True, "result": {"unsubscribed": True}, "authContext": captured_lease.public()}
                 else:
-                    response = await service.dispatch(captured_lease, frame)
+                    response = await service.dispatch(captured_lease, frame, uploads=uploads if platform else None)
                     if method == "chat.sidebar" and sidebar_template and response.get("ok"):
                         agent_id, template_identify = sidebar_template
                         for row in response["result"]["items"]:
@@ -492,7 +522,9 @@ def create_app(service, platform_pool=None, platform_release=None):
     async def reap_bindings():
         while True:
             await asyncio.sleep(2)
-            platform_pool.reap()
+            if shared:
+                platform_pool.reap()
+            uploads.prune()
 
     reaper = None
 
@@ -506,6 +538,7 @@ def create_app(service, platform_pool=None, platform_release=None):
             await asyncio.gather(reaper, return_exceptions=True)
         if platform_pool is not None:
             await platform_pool.close()
+            uploads.close()
         await service.close()
 
     app.router.add_post("/v1/auth/tickets", issue_ticket)
@@ -515,12 +548,13 @@ def create_app(service, platform_pool=None, platform_release=None):
     app.router.add_get("/v1/ws", websocket)
     if platform_pool is not None:
         app.router.add_get("/v1/platform/ws", platform_websocket)
+        app.router.add_put("/v1/platform/ws/attachments/{identifier}", platform_attachment)
         app.router.add_post("/v1/platform/readiness", platform_readiness)
         if platform_release is not None:
             app.router.add_post("/v1/platform/release", platform_release_status)
     app.router.add_get("/v1/resources/{identifier}", resource)
     app.on_startup.append(startup)
-    if shared:
+    if platform_pool is not None:
         app.on_startup.append(start_reaper)
     app.on_cleanup.append(cleanup)
     return app
