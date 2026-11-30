@@ -7,7 +7,7 @@ from ....core.errors import APIError
 from ....core.store import canonical
 from ....path_io import read_without_links
 from ....segment_timing import measured_read
-from ...base import InlineAttachments
+from ...base import InlineAttachments, NativeInlineFiles
 from ..input_triggers import evidence
 from ..local import LocalRunner
 from ..message_projection import message_dto
@@ -30,6 +30,19 @@ class OpenClawAdapter(OpenClawRuntime):
         ("image/png", "image/jpeg", "image/webp", "image/gif"),
         ("application/pdf", "text/plain"), 6 * 1024 * 1024, "An image exceeds OpenClaw's 6 MiB limit",
     )
+
+    def native_inline_files(self):
+        if implementation(self.version, "native_inline_files") is None:
+            return None
+        # Sandbox staging also handles image offloads for text-only models.
+        # Use its stricter bound without needing to infer the thread's model.
+        configured = self.config().get("agents", {}).get("defaults", {}).get("mediaMaxMb")
+        max_mib = min(5, configured) if type(configured) in (int, float) and configured > 0 else 5
+        max_bytes = int(max_mib * 1024 * 1024)
+        if not max_bytes:
+            return None
+        return NativeInlineFiles((*self.inline_attachments.file_types, "application/zip", "application/octet-stream"),
+                                 max_bytes, 10)
 
     def read_session_index(self, agent, config, max_bytes=64 * 1024 * 1024):
         root = self.context.state_dir
@@ -91,7 +104,8 @@ class OpenClawAdapter(OpenClawRuntime):
             mappings.append(("resource", native, data))
             return self.store.object_id("resource", self.runtime_id, native)
         dto = message_dto(message, thread_id=params["threadId"], segment_id=params["segmentId"], projection=projection,
-                          register_resource=register, revision=revision, upload_attachments=message.get("_uploadAttachments"))
+                          register_resource=register, revision=revision, upload_attachments=message.get("_uploadAttachments"),
+                          image_previews=message.get("_imagePreviews"))
         dto["statistics"] = message.get("statistics")
         if message.get("fullMessageRef"):
             dto["fullMessageRef"] = {"method": "messages.get", "params": {"runtimeId": self.runtime_id,

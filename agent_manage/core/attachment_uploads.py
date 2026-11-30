@@ -1,6 +1,5 @@
 """Short-lived, principal-scoped binary uploads for a Chat run."""
 import asyncio
-import base64
 import hashlib
 import hmac
 import os
@@ -75,21 +74,6 @@ class AttachmentSource:
                 raise OSError("Staged attachment ended early")
             output.write(chunk)
             offset += len(chunk)
-
-
-@dataclass(frozen=True)
-class InlineFileSource:
-    parts: tuple[str, ...]
-    content: str = field(repr=False)
-
-    @property
-    def size(self):
-        padding = 2 if self.content.endswith("==") else int(self.content.endswith("="))
-        return len(self.content) // 4 * 3 - padding
-
-    def write_to(self, output):
-        for offset in range(0, len(self.content), CHUNK_BYTES):
-            output.write(base64.b64decode(self.content[offset:offset + CHUNK_BYTES], validate=True))
 
 
 @dataclass

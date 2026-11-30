@@ -18,12 +18,10 @@ Small attachments can be sent inline on the existing WebSocket:
 }}
 ```
 
-Inline limits are 23 MiB of combined base64 text (17.25 MiB of original
-content), 24 MiB including JSON and 6 MiB per image. Legacy flows allow five
-inline items. Supported declared types
-are PNG, JPEG, WebP, GIF, PDF and plain text. No data-URL prefix, local
-paths, remote URLs or inline video uploads. Invalid types and base64 are rejected
-before dispatch; the native model may impose a lower limit.
+Inline limits are 23 MiB of combined Base64 and 24 MiB including JSON. Legacy
+flows accept five inline items and up to 6 MiB per image. Legacy types are PNG,
+JPEG, WebP, GIF, PDF and plain text. Use nonempty standard Base64 with no
+data-URL prefix. Local paths and remote URLs cannot be used as attachments.
 
 The local discovery addition is `capabilities.get {runtimeId}`. An authorized
 instance grant returns the normal method catalog and an optional
@@ -34,39 +32,39 @@ legacy limits. The gateway can be configured with a lower request limit.
 
 ### Files in a single WebSocket message
 
-Manager 1.0.016 can carry ordinary files, ZIP files and directory entries in
-the same `runs.create` as existing inline images. Enable this UI when
-`capabilities.get` returns:
+Enable native file delivery when `capabilities.get` returns
+`attachmentInlineFiles.delivery: "native"`. An OpenClaw 2026.7.1, 2026.7.1-1 or
+2026.7.1-2 runtime with the default file limit returns:
 
 ```json
-{"attachmentInlineFiles":{"supportsRelativePaths":true,"maxBase64Bytes":24117248,"maxRequestBytes":25165824,"maxFileBytes":18087936}}
+{"attachmentInlineFiles":{"delivery":"native","supportsRelativePaths":false,"folderArchiveMimeType":"application/zip","maxFileBytes":5242880,"maxImageCount":10,"maxBase64Bytes":24117248,"maxRequestBytes":25165824,"mimeTypes":["application/pdf","text/plain","application/zip","application/octet-stream"]}}
 ```
 
-In `runs.create.params.attachments`, keep the original four-field format for
-native inline attachments. Add a generic file as
-`{"type":"file","mimeType":"application/octet-stream","fileName":"notes.txt","relativePath":"project/notes.txt","content":"aGVsbG8="}`.
-Use just the basename for `relativePath` on a standalone file. The filename
-must match the last segment. For a directory send one entry per file and
-retain its slash-delimited relative path. ZIP is a single unchanged file.
-Empty files use an empty Base64 string. Submit these entries in one message.
-Use the independent HTTPS flow for requests that supply `attachmentIds`.
+Send every file in the same `runs.create.params.attachments` array. Use the
+four-field native format, for example
+`{"type":"file","mimeType":"text/plain","fileName":"notes.txt","content":"aGVsbG8="}`.
+Use `type:"image"` and the image MIME for PNG, JPEG, WebP and GIF. Use
+`type:"file"` and `application/octet-stream` for other files when a listed
+file MIME does not apply. Send a folder as one ZIP containing its directory
+tree. Pass an existing ZIP through unchanged and use `application/zip` for
+both. `fileName` is a basename of at most 128 characters. For legacy
+standalone files, Manager accepts `relativePath` equal to `fileName` and
+strips it before calling OpenClaw. Nested paths must be inside the ZIP.
 
-When `attachmentInlineFiles` is present, both attachment capability objects
-omit `maxCount` and the WSS send has no fixed attachment count. A numeric
-`attachments.maxCount` from an older or disabled runtime still applies.
-The HTTPS reference flow retains its existing limits, including five inline
-items when sending `attachmentIds`. Native inline images retain their 6 MiB
-per-image limit. Sum `4 * ceil(sizeBytes / 3)`
-for every attachment, including images. That sum must fit 23 MiB, and the
-UTF-8 bytes of the complete JSON request must fit 24 MiB. A single generic
-file can be up to 18,087,936 bytes (17.25 MiB). For multiple files, the limit
-depends on each file's Base64 padding and the JSON overhead. Paths follow the
-same validation as the HTTPS flow below. User message projections return only
-the relative names as `attachments: [{relativePath}]` after the turn.
+Read `maxFileBytes` for each file or archive and `attachments.maxImageBytes`
+for each image. The default 5 MiB bound accounts for native sandbox staging.
+The same limits use a lower value when `agents.defaults.mediaMaxMb` is lower.
+At most `maxImageCount` images can be sent, including on text-only models.
+Both capability objects omit the fixed total `maxCount`. Sum
+`4 * ceil(sizeBytes / 3)` for every attachment and verify it fits
+`maxBase64Bytes`. Verify the UTF-8 JSON request fits `maxRequestBytes`.
+Send files with standard Base64 in one WebSocket message. Manager forwards
+them in `chat.send.attachments`; OpenClaw handles inbound media for the run.
 
-The trusted Host profile must enable `attachmentInlineFiles` and provide the
-[attachment volume](v1-shared-host.md#chat2-attachment-volume). The Edge and
+The trusted Host profile must enable `attachmentInlineFiles`. The Edge and
 Host must pass the existing large WSS message budget through to Manager.
+The attachment volume applies to the independent HTTPS flow below. Its limits
+remain in effect when a request supplies `attachmentIds`.
 
 ### Private binary upload
 

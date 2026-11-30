@@ -517,28 +517,54 @@ class SegmentReader:
         return json.loads(data)
 
     @staticmethod
-    def local_media(value):
-        return isinstance(value, str) and not re.match(r"https?://", value, re.I) and Path(value).suffix.lower() in EXTENSIONS
+    def inbound_media_name(value):
+        if not value.isprintable():
+            return None
+        try:
+            uri = urlparse(value)
+            name = unquote(uri.path[1:], errors="strict")
+        except (ValueError, UnicodeError):
+            return None
+        if (uri.scheme != "media" or uri.netloc != "inbound" or not uri.path.startswith("/") or uri.query or uri.fragment
+                or not name or not name.isprintable() or name in (".", "..")
+                or any(char in name for char in "/\\:")
+                or Path(name).suffix.lower() not in EXTENSIONS):
+            return None
+        return name
+
+    def local_media(self, value):
+        if not isinstance(value, str):
+            return False
+        if self.manager_read and value.lower().startswith("media://"):
+            return self.inbound_media_name(value) is not None
+        return not re.match(r"https?://", value, re.I) and Path(value).suffix.lower() in EXTENSIONS
 
     @timed("mediaReadAndHashMs")
     def local_media_read(self, value, *, with_bytes=False, offset=0, length=MEDIA_CHUNK_BYTES):
-        if not self.local_media(value):
+        if not isinstance(value, str):
             fail("FORBIDDEN", "Unsupported media reference")
-        if value.startswith("file://"):
+        inbound = self.inbound_media_name(value) if self.manager_read and value.lower().startswith("media://") else None
+        if inbound is None and not self.local_media(value):
+            fail("FORBIDDEN", "Unsupported media reference")
+        roots = self.media_roots
+        if inbound is not None:
+            roots = [self.media_roots[1]]
+            target = roots[0] / "inbound" / inbound
+        elif value.startswith("file://"):
             url = urlparse(value)
             if url.netloc not in ("", "localhost"):
                 fail("FORBIDDEN", "Unsupported media reference")
             target = Path(unquote(url.path))
         else:
             target = self.media_roots[0] / value
-        if self.native_path_resolver and (value.startswith("file://") or Path(value).is_absolute()):
+        if inbound is None and self.native_path_resolver and (value.startswith("file://") or Path(value).is_absolute()):
             from ....core.errors import APIError
             try:
                 target = self.native_path_resolver(str(target))
             except APIError:
                 fail("FORBIDDEN", "Media path is outside the registered mounts")
         try:
-            file = self.checked_file(target, self.media_roots)
+            file = self.checked_file(target, roots)
             fd = self.open_read(file)
         except FileNotFoundError:
             fail("MEDIA_NOT_FOUND", "Media file is missing")
@@ -613,7 +639,10 @@ class SegmentReader:
                 media = self.local_media_read(value)
                 media_hash = media["sha256"]
                 metadata.update(sizeBytes=media["totalBytes"], mimeType=media["contentType"])
-                name = Path(unquote(urlparse(value).path) if value.startswith("file://") else value).name
+                if self.manager_read and value.lower().startswith("media://"):
+                    name = self.inbound_media_name(value)
+                else:
+                    name = Path(unquote(urlparse(value).path) if value.startswith("file://") else value).name
             if (isinstance(name, str) and 0 < len(name) <= 128 and name.isprintable()
                     and name not in (".", "..") and not any(char in name for char in "/\\:")):
                 metadata["fileName"] = name
@@ -645,8 +674,14 @@ class SegmentReader:
         message["__openclaw"] = {**message.get("__openclaw", {}), "id": self.identifier(row), **({"kind": raw.get("type")} if raw.get("type") != "message" else {})}
         media, identities = [], set()
         pending = [] if self.manager_read and self.input["action"] in ("history", "message") else None
+        pair_user_images = pending is not None and message.get("role") == "user"
+        if pending is not None:
+            message.pop("_imagePreviews", None)
 
         def add(reference):
+            if pair_user_images:
+                media.append(reference)
+                return
             identity = (reference.get("mediaId"), reference.get("purpose"))
             if identity in identities:
                 return
@@ -681,6 +716,12 @@ class SegmentReader:
                     visit(child, [*pointer, key], isinstance(child, list) and key in {"paths", "savedPaths", "mediaUrls", "MediaPaths"}, purpose)
         visit(message, [], purpose={"user": "user_input", "assistant": "assistant_output", "toolResult": "tool_output",
                                    "tool": "tool_output", "function": "tool_output"}.get(message.get("role"), "unknown"))
+        if pair_user_images and media:
+            from .user_images import project_user_images
+
+            media, previews = project_user_images(message, media, pending)
+            if previews:
+                message["_imagePreviews"] = previews
         if media:
             message["mediaRefs"] = media
         if omit_thinking:

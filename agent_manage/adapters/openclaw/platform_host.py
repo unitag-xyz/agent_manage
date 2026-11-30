@@ -31,8 +31,7 @@ class OpenClawPlatformHost:
         self.inline_files = profile.get("attachmentInlineFiles", False)
         if type(self.http_uploads) is not bool or type(self.inline_files) is not bool:
             raise ValueError("Attachment transport flags must be booleans")
-        self.upload_delivery = (OpenClawUploadDelivery(mount / "attachments")
-                                if self.http_uploads or self.inline_files else None)
+        self.upload_delivery = OpenClawUploadDelivery(mount / "attachments") if self.http_uploads else None
         self.origin_domain = profile.get("gatewayOriginDomain")
         if ("gatewayOrigin" in profile) == ("gatewayOriginDomain" in profile):
             raise ValueError("Configure exactly one native Gateway Origin source")

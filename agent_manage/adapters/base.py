@@ -39,6 +39,13 @@ class InlineAttachments:
 
 
 @dataclass(frozen=True)
+class NativeInlineFiles:
+    file_types: tuple[str, ...]
+    max_file_bytes: int
+    max_image_count: int
+
+
+@dataclass(frozen=True)
 class ResolvedAgentBinding:
     agent_id: str
     installation_id: str

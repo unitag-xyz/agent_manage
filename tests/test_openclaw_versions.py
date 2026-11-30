@@ -32,8 +32,9 @@ class OpenClawVersionTests(unittest.TestCase):
 
     def test_single_lookup_reports_folder_capabilities_and_test_coverage(self):
         cases = (
-            ("2026.7.1", "v2026_7", {"runtime", "history", "codex_auth", "host_reload"}, True),
-            ("2026.7.1-2", "v2026_7", {"runtime", "history", "codex_auth"}, True),
+            ("2026.7.1", "v2026_7", {"runtime", "history", "codex_auth", "host_reload", "native_inline_files"}, True),
+            ("2026.7.1-1", "v2026_7", {"runtime", "history", "codex_auth", "native_inline_files"}, False),
+            ("2026.7.1-2", "v2026_7", {"runtime", "history", "codex_auth", "native_inline_files"}, True),
             ("2026.7.35", "v2026_7", {"runtime", "history", "codex_auth", "revision_pin"}, True),
             ("2026.11.11", "v2026_11", {"runtime", "config", "revision_pin", "history_rpc", "history_rpc_bytes",
                                       "history_rpc_segment_lookup"}, True),

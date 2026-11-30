@@ -186,15 +186,14 @@ class HostBindingTest(unittest.IsolatedAsyncioTestCase):
 
     async def check_chat2_file_delivery(self, *, over_websocket):
         from agent_manage.core.attachment_uploads import CAPABILITY
-        from agent_manage.core.service import INLINE_FILE_CAPABILITY
         from agent_manage.adapters.openclaw.upload_delivery import NATIVE_ROOT
         from agent_manage.platform_runtime import PlatformRuntimePool
 
         self.registration()
         root = self.root / "one"
         delivery = root / "attachments"
-        delivery.mkdir()
-        delivery.chmod(0o711)
+        if not over_websocket:
+            delivery.mkdir(mode=0o711)
         sessions = root / "config/agents/main/sessions"
         sessions.mkdir(parents=True)
         (sessions / "sessions.json").write_text(json.dumps({
@@ -251,24 +250,33 @@ class HostBindingTest(unittest.IsolatedAsyncioTestCase):
                     capabilities = await rpc(owner, "capabilities.get")
                     capability = "attachmentInlineFiles" if over_websocket else "attachmentUploads"
                     other_capability = "attachmentUploads" if over_websocket else "attachmentInlineFiles"
-                    self.assertEqual(INLINE_FILE_CAPABILITY if over_websocket else CAPABILITY, capabilities["result"][capability])
                     self.assertNotIn(other_capability, capabilities["result"])
                     self.assertEqual("inline", capabilities["result"]["attachments"]["mode"])
                     if over_websocket:
+                        self.assertEqual({
+                            "delivery": "native", "supportsRelativePaths": False, "folderArchiveMimeType": "application/zip",
+                            "maxFileBytes": 5 * 1024 * 1024, "maxImageCount": 10,
+                            "maxBase64Bytes": 23 * 1024 * 1024, "maxRequestBytes": 24 * 1024 * 1024,
+                            "mimeTypes": ["application/pdf", "text/plain", "application/zip", "application/octet-stream"],
+                        }, capabilities["result"][capability])
+                        self.assertEqual(5 * 1024 * 1024, capabilities["result"]["attachments"]["maxImageBytes"])
+                        self.assertEqual(10, capabilities["result"]["attachments"]["maxImageCount"])
                         self.assertNotIn("maxCount", capabilities["result"]["attachments"])
                         self.assertNotIn("maxCount", capabilities["result"]["attachmentInlineFiles"])
+                        self.assertFalse(delivery.exists())
                     else:
+                        self.assertEqual(CAPABILITY, capabilities["result"][capability])
                         self.assertEqual(5, capabilities["result"]["attachments"]["maxCount"])
-                    delivery.chmod(0o700)
-                    self.assertNotIn(capability, (await rpc(owner, "capabilities.get"))["result"])
-                    delivery.chmod(0o711)
+                        delivery.chmod(0o700)
+                        self.assertNotIn(capability, (await rpc(owner, "capabilities.get"))["result"])
+                        delivery.chmod(0o711)
                     target = next(iter(pool.services.values())).adapter("one")
                     agent = target.agents()[0]["agentId"]
                     thread = target.register_thread(agent, "agent:main:upload")
                     another = target.register_thread(agent, "agent:main:other")
                     with io.BytesIO() as archive:
                         with zipfile.ZipFile(archive, "w") as zipped:
-                            zipped.writestr("source.txt", b"z" * 1024 * 1024)
+                            zipped.writestr("project/nested/source.txt", b"z" * 1024 * 1024)
                         content = archive.getvalue()
                     legacy_image = {"type": "image", "mimeType": "image/png", "fileName": "small.png",
                                     "content": "aGVsbG8="}
@@ -281,23 +289,38 @@ class HostBindingTest(unittest.IsolatedAsyncioTestCase):
                             result = await rpc(owner, "runs.create", **{**params, "attachments": attachments})
                             self.assertEqual(error, result["error"]["code"], result)
 
-                        def inline_file(path, data):
-                            return {"type": "file", "mimeType": "application/octet-stream", "fileName": path.split("/")[-1],
-                                    "relativePath": path, "content": base64.b64encode(data).decode()}
+                        def inline_file(name, data, mime="application/octet-stream"):
+                            return {"type": "file", "mimeType": mime, "fileName": name,
+                                    "content": base64.b64encode(data).decode()}
 
                         disabled = await rpc(owner, "attachments.prepare", threadId=thread,
                                              relativePath="file.zip", sizeBytes=1)
                         self.assertEqual("UNSUPPORTED", disabled["error"]["code"], disabled)
-                        expected_files.update({"project/docs/说明.txt": b"Read me",
-                                               "project/docs/index.txt": b"Index", "project/empty": b"",
-                                               "project/docs/extra.txt": b"Extra", "project/license.txt": b"License"})
-                        files = [inline_file(path, data) for path, data in expected_files.items()]
-                        await check_rejection([inline_file("project/../unsafe", b"x")], "INVALID_ARGUMENT")
-                        await check_rejection([{**files[1], "fileName": "different"}], "INVALID_ARGUMENT")
-                        await check_rejection([{**files[1], "content": "AB=C"}], "INVALID_ARGUMENT")
-                        await check_rejection([files[0], inline_file("project", b"x")], "INVALID_ARGUMENT")
-                        await check_rejection([files[0], files[0]], "INVALID_ARGUMENT")
-                        params["attachments"].extend(files)
+                        archive_file = inline_file("project.zip", content, "application/zip")
+                        ordinary = inline_file("notes.txt", b"Read me", "text/plain")
+                        generic = inline_file("source.bin", b"\x00\xff\x01")
+                        await check_rejection([{**ordinary, "fileName": "../unsafe"}], "INVALID_ARGUMENT")
+                        await check_rejection([{**ordinary, "relativePath": "project/notes.txt"}], "INVALID_ARGUMENT")
+                        await check_rejection([{**ordinary, "content": "AB=C"}], "INVALID_ARGUMENT")
+                        await check_rejection([{**ordinary, "content": ""}], "INVALID_ARGUMENT")
+                        await check_rejection([inline_file("too-big.bin", b"x" * (5 * 1024 * 1024 + 1))],
+                                              "REQUEST_TOO_LARGE")
+                        await check_rejection([legacy_image] * 11, "INVALID_ARGUMENT")
+
+                        config_path = root / "config/openclaw.json"
+                        config = json.loads(config_path.read_text())
+                        config["agents"]["defaults"] = {"mediaMaxMb": 1}
+                        config_path.write_text(json.dumps(config))
+                        reduced = (await rpc(owner, "capabilities.get"))["result"]
+                        self.assertEqual(1024 * 1024, reduced[capability]["maxFileBytes"])
+                        self.assertEqual(1024 * 1024, reduced["attachments"]["maxImageBytes"])
+                        await check_rejection([archive_file], "REQUEST_TOO_LARGE")
+                        del config["agents"]["defaults"]
+                        config_path.write_text(json.dumps(config))
+
+                        params["attachments"].extend([archive_file, ordinary, {**generic, "relativePath": "source.bin"},
+                            inline_file("readme.pdf", b"%PDF-1.4", "application/pdf"),
+                            inline_file("sidecar.bin", b"metadata")])
                     else:
                         capped = await rpc(owner, "runs.create", **{**params, "attachments": [legacy_image] * 6})
                         self.assertEqual("INVALID_ARGUMENT", capped["error"]["code"], capped)
@@ -341,6 +364,17 @@ class HostBindingTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(done["operationId"], replay["result"]["operationId"])
                     sends = [call.args[1] for call in native.await_args_list if call.args[0] == "chat.send"]
                     self.assertEqual(1, len(sends))
+                    if over_websocket:
+                        self.assertEqual(params["message"], sends[0]["message"])
+                        self.assertEqual([legacy_image, archive_file, ordinary, generic, *params["attachments"][4:]],
+                                         sends[0]["attachments"])
+                        archive_bytes = base64.b64decode(sends[0]["attachments"][1]["content"])
+                        self.assertEqual(content, archive_bytes)
+                        with zipfile.ZipFile(io.BytesIO(archive_bytes)) as zipped:
+                            self.assertEqual(["project/nested/source.txt"], zipped.namelist())
+                            self.assertEqual(b"z" * 1024 * 1024, zipped.read("project/nested/source.txt"))
+                        self.assertFalse(delivery.exists())
+                        return
                     self.assertEqual([legacy_image], sends[0]["attachments"])
                     manifest = json.loads(sends[0]["message"].splitlines()[-1])
                     runtime_path = Path(manifest["directory"]).relative_to(NATIVE_ROOT)
@@ -415,26 +449,23 @@ class HostBindingTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(NATIVE_ROOT, json.dumps(full))
 
     def test_chat2_inline_file_base64_budget_counts_each_files_padding(self):
-        from agent_manage.core.service import INLINE_FILE_CAPABILITY, MAX_INLINE_ATTACHMENT_BASE64
+        from agent_manage.adapters.base import NativeInlineFiles
+        from agent_manage.core.service import MAX_INLINE_ATTACHMENT_BASE64
 
         service = build_service({"stateDirectory": str(self.root / "size-check")})
         self.services.append(service)
-        params = {"runtimeId": "one"}
+        limit = 5 * 1024 * 1024
+        policy = NativeInlineFiles(("application/octet-stream",), limit, 10)
         big = {"type": "file", "mimeType": "application/octet-stream", "fileName": "big.bin",
-               "relativePath": "folder/big.bin", "content": "YWFh" * (MAX_INLINE_ATTACHMENT_BASE64 // 4)}
-        one_byte = {**big, "fileName": "small", "relativePath": "folder/small", "content": "YQ=="}
+               "content": base64.b64encode(b"x" * limit).decode()}
+        one_byte = {**big, "fileName": "small", "content": "YQ=="}
         image = {"type": "image", "mimeType": "image/png", "fileName": "small.png", "content": "YQ=="}
-
-        self.assertEqual(18_087_936, INLINE_FILE_CAPABILITY["maxFileBytes"])
-        service.validate_attachments({**params, "attachments": [big]})
-        almost_full = {**big, "content": big["content"][:-4]}
-        service.validate_attachments({**params, "attachments": [almost_full, one_byte]})
+        remaining = MAX_INLINE_ATTACHMENT_BASE64 - 3 * len(big["content"])
+        almost_full = [big, big, big, {**big, "content": "YWFh" * (remaining // 4 - 1)}]
+        service.validate_attachments({"runtimeId": "one", "attachments": [*almost_full, one_byte]}, native_files=policy)
         with self.assertRaises(APIError) as too_large:
-            service.validate_attachments({**params, "attachments": [almost_full, one_byte, image]})
+            service.validate_attachments({"runtimeId": "one", "attachments": [*almost_full, one_byte, image]}, native_files=policy)
         self.assertEqual("REQUEST_TOO_LARGE", too_large.exception.code)
-        with self.assertRaises(APIError) as one_byte_over:
-            service.validate_attachments({**params, "attachments": [{**big, "content": big["content"] + "YQ=="}]})
-        self.assertEqual("REQUEST_TOO_LARGE", one_byte_over.exception.code)
 
     async def test_owner_sidebar_and_agent_switch_share_a_single_platform_socket(self):
         from agent_manage.platform_runtime import PlatformRuntimePool

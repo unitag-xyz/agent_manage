@@ -5,11 +5,10 @@
 The tested OpenClaw build limits a native WebSocket message to 25 MiB.
 A single 20 MiB attachment needs about 26.7 MiB in base64, before the RPC
 envelope. Browser-side chunking does not remove that upstream limit.
-Native `chat.send` accepts inline images as Base64. Manager delivers generic
-files on a private runtime volume and gives OpenClaw the native read paths.
 Opt-in [single-message WSS files](chat2-host-frontend-handoff.md#files-in-a-single-websocket-message)
-share the existing byte budgets of 23 MiB combined Base64 and 24 MiB per Chat2
-request. Legacy flows retain their attachment count. The independent
+pass ordinary files, ZIPs and images to native `chat.send.attachments`.
+Native sandbox staging sets the default 5 MiB per-file limit. The request
+budgets are 23 MiB combined Base64 and 24 MiB per Chat2 message. The independent
 [private HTTPS upload](chat2-host-frontend-handoff.md#private-binary-upload)
 uses thread-scoped IDs and accommodates larger files. Both flows share
 `clientRequestId` Operation deduplication. Resumable upload is outside the

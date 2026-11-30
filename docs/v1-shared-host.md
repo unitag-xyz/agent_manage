@@ -172,7 +172,7 @@ The local source freeze is recorded in
 
 ## Chat2 attachment volume
 
-Both binary transports use the attachment volume. Provision a dedicated
+The compatibility HTTPS transport uses this volume. Provision a dedicated
 directory at `<mountRoot>/attachments` for the current binding. Manager must
 own it, have write access and see mode `0711`. Keep its parents link-free,
 deployment-owned and non-writable by tenants. Mount the same directory
@@ -181,11 +181,13 @@ outside every public document root. Verify that the Agent tool namespace can
 read it, including sandbox mounts where applicable. Use a separate volume
 for each runtime and binding generation.
 
-For the single-message WSS transport, set `"attachmentInlineFiles": true`
-in the trusted binding (or in the single-container `platformSandbox` profile).
-Keep the existing `chat.instance` grant and ensure Edge and Host allow a
-24 MiB WebSocket message through the existing Chat route. Only set
-`"attachmentUploads": true` when the HTTPS route is also available.
+## Chat2 native WebSocket attachments
+
+Set `"attachmentInlineFiles": true` in the trusted binding or single-container
+`platformSandbox` profile. Keep the existing `chat.instance` grant and ensure
+Edge and Host allow a 24 MiB WebSocket message through the existing Chat route.
+The advertised `delivery:"native"` path uses OpenClaw's own inbound media
+handling and requires only the existing runtime mounts.
 
 ## Chat2 binary upload deployment
 

@@ -365,6 +365,83 @@ class APITest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.headers["Content-Range"], f"bytes 123-456/{len(self.media)}")
         self.assertEqual(before, (self.index_path.read_bytes(), self.index_path.stat().st_mtime_ns))
 
+    async def test_user_image_variants_match_in_paged_and_full_history(self):
+        inbound = self.runtime / "media" / "inbound"
+        inbound.mkdir(parents=True)
+        originals = {
+            "first upload.png": b"first original", "second.png": b"second original",
+            "same.png": b"same bytes", "document.pdf": b"document",
+        }
+        for name, data in originals.items():
+            (inbound / name).write_bytes(data)
+
+        def image(data):
+            return {"type": "image", "mimeType": "image/png", "data": base64.b64encode(data).decode()}
+
+        def resource_blocks(message):
+            return [block for block in message["content"] if block["type"] == "resource"]
+
+        modern = self.record("modern", "user", [{"type": "thinking", "thinking": "hidden"},
+            image(b"second preview"), image(b"first preview"), image(b"distinct")], None)
+        modern["message"]["__openclaw"] = {
+            "mediaImageBlockFactIndexes": [1, 0, None],
+            "media": [{"url": "media://inbound/first%20upload.png"}, {"path": "media://inbound/second.png"},
+                      {"url": "media://inbound/document.pdf"}, {"url": "media://inbound/%2E%2E%2Fsecret.png"}],
+        }
+        (inbound.parent / "secret.png").write_bytes(b"outside inbound")
+        fallback = self.record("legacy", "user", [image(b"legacy preview")], "modern")
+        fallback["message"].update(MediaPath=str(inbound / "second.png"), MediaPaths=[str(inbound / "second.png")])
+        ambiguous = self.record("ambiguous", "user", [image(b"left"), image(b"right")], "legacy")
+        ambiguous["message"]["__openclaw"] = {
+            "mediaImageBlockFactIndexes": [0, 0], "media": [{"url": "media://inbound/second.png"}],
+        }
+        same = self.record("same", "user", [image(b"same bytes")], "ambiguous")
+        same["message"]["media"] = [{"url": "media://inbound/same.png"}]
+        same["message"]["__openclaw"] = {"mediaImageLayout": {"slots": [{"kind": "inline", "factIndex": 0}]}}
+        assistant = self.record("assistant", "assistant", [image(b"assistant preview")], "same")
+        assistant["message"]["__openclaw"] = {
+            "mediaImageBlockFactIndexes": [0], "media": [{"url": "media://inbound/second.png"}],
+        }
+        archived = next(self.sessions.glob(self.physical_ids[0] + ".jsonl.reset.*"))
+        archived.write_text("".join(json.dumps(row) + "\n" for row in (modern, fallback, ambiguous, same, assistant)))
+
+        scope = {"threadId": self.thread, "segmentId": self.segment}
+        cursor = {"edge": "start", "omitThinking": True}
+        seen = {}
+        while cursor:
+            page = await self.rpc("messages.list", {**scope, **cursor, "limit": 1})
+            self.assertTrue(page["ok"], page)
+            for message in page["result"]["items"]:
+                full = await self.rpc("messages.get", {**scope, "messageId": message["id"]})
+                self.assertTrue(full["ok"], full)
+                blocks = resource_blocks(message)
+                self.assertEqual(blocks, resource_blocks(full["result"]["message"]))
+                seen[message["id"]] = blocks
+            next_cursor = page["result"]["newerCursor"]
+            cursor = {"cursor": next_cursor} if next_cursor else {}
+
+        first, second, distinct, pdf = seen["modern"]
+        self.assertEqual(["second.png", "first upload.png", None, "document.pdf"],
+                         [block.get("fileName") for block in (first, second, distinct, pdf)])
+        self.assertEqual("application/pdf", pdf["mimeType"])
+        self.assertNotIn("previewResourceId", distinct)
+        self.assertNotIn("previewResourceId", pdf)
+        legacy, = seen["legacy"]
+        for block, original, preview in ((first, b"second original", b"second preview"),
+                                         (second, b"first original", b"first preview"),
+                                         (legacy, b"second original", b"legacy preview")):
+            for key, expected in (("resourceId", original), ("previewResourceId", preview)):
+                response = await self.rpc("resources.get", {"resourceId": block[key], "offset": 0, "length": 128})
+                self.assertTrue(response["ok"], response)
+                self.assertEqual(expected, base64.b64decode(response["result"]["data"]))
+
+        self.assertEqual(3, len(seen["ambiguous"]))
+        self.assertEqual(2, len(seen["assistant"]))
+        self.assertFalse(any("previewResourceId" in item for item in seen["ambiguous"] + seen["assistant"]))
+        single, = seen["same"]
+        self.assertEqual("same.png", single["fileName"])
+        self.assertNotIn("previewResourceId", single)
+
     async def test_history_paging_after_a_day_still_requires_an_authorized_lease(self):
         params = {"threadId": self.thread, "segmentId": self.segment, "limit": 1}
         with patch("agent_manage.adapters.openclaw.v2026_7.segment_reader.time", wraps=time) as reader_clock:

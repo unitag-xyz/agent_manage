@@ -5,7 +5,8 @@ from .message_fields import millis, preview_arguments
 from .upload_message import project_upload_message
 
 
-def message_dto(raw, *, thread_id, segment_id, projection, register_resource, revision=None, upload_attachments=None):
+def message_dto(raw, *, thread_id, segment_id, projection, register_resource, revision=None, upload_attachments=None,
+                image_previews=None):
     native_id = raw.get("id") or raw.get("__openclaw", {}).get("id")
     identifier = str(native_id or hashlib.sha256(canonical(raw).encode()).hexdigest())
     revision = revision or hashlib.sha256(canonical(raw).encode()).hexdigest()
@@ -40,11 +41,16 @@ def message_dto(raw, *, thread_id, segment_id, projection, register_resource, re
         content = [{"blockId": identifier + ":result", "type": "tool_result", "toolCallId": raw.get("toolCallId"),
                     "name": raw.get("toolName"), "summary": raw.get("toolSummary") or content,
                     "status": "failed" if raw.get("isError") is True else "completed" if raw.get("isError") is False else "unknown"}]
-    for ref in raw.get("mediaRefs", []):
+    for index, ref in enumerate(raw.get("mediaRefs", [])):
         resource_id = register_resource(ref)
         if isinstance(resource_id, str):
-            content.append({"blockId": identifier + ":" + resource_id, "type": "resource", "resourceId": resource_id,
-                            **{field: ref[field] for field in ("purpose", "fileName", "mimeType", "sizeBytes") if field in ref}})
+            block = {"blockId": identifier + ":" + resource_id, "type": "resource", "resourceId": resource_id,
+                     **{field: ref[field] for field in ("purpose", "fileName", "mimeType", "sizeBytes") if field in ref}}
+            if image_previews and (preview := image_previews.get(str(index))):
+                preview_id = register_resource(preview)
+                if isinstance(preview_id, str) and preview_id != resource_id:
+                    block["previewResourceId"] = preview_id
+            content.append(block)
         else:
             content.append({"blockId": identifier + ":media-pending:" + str(len(content)), "type": "notice",
                             "code": "MEDIA_PENDING_HISTORY", "text": "Media requires an authorized history reference"})

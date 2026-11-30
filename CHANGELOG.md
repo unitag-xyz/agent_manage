@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Pair user-uploaded image previews with their originals in Chat2 history and resolve inbound media references for original downloads.
+- Send Chat2 WebSocket files, ZIPs and images directly through OpenClaw's native attachments. Folders travel as one ZIP with the directory tree intact. Advertise the per-file staging limit and drop the extra Host volume requirement for this path.
+
 ## 1.0.016 - 2026-11-30
 
 - Add opt-in single-message Chat2 WebSocket file and directory attachments. Enabled runtimes use the existing byte budgets without a fixed attachment count. ZIP files stay intact and directory entries retain their paths. Existing inline and HTTPS clients keep their published limits when using the legacy flows.

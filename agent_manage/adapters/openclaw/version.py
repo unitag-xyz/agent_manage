@@ -41,6 +41,8 @@ FAMILIES = (
     VersionFamily("v2026_7", lambda version: _JULY.fullmatch(version) is not None,
                   frozenset({"history", "codex_auth"})),
     VersionFamily("v2026_7", lambda version: version == "2026.7.1", frozenset({"host_reload"})),
+    VersionFamily("v2026_7", lambda version: version in {"2026.7.1", "2026.7.1-1", "2026.7.1-2"},
+                  frozenset({"native_inline_files"})),
 )
 
 RUNTIME_CAPABILITIES = (

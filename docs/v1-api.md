@@ -127,7 +127,7 @@ All calls include `runtimeId`. The following methods are enabled by the instance
 | `threads.thinking.get/update` | `threadId`; get returns the override, available levels and default when advertised. Update requires `thinkingLevel` (null clears the override) and `clientRequestId`; wait for the Operation before rereading. An unknown or busy session is not patched. |
 | `threads.delete/reset` | `threadId` and `clientRequestId`; returns an Operation. Delete explicitly requests native transcript removal and rejects a main thread with `MAIN_THREAD_PROTECTED`. |
 | `sessions.subscribe/unsubscribe` | WebSocket only. `sessions.changed` is an invalidation signal without a native key or message. Refresh the sidebar on receipt; subscribe again after reconnect or native resync. |
-| `runs.create` attachments | The native format is `{type,mimeType,fileName,content}` and limits each inline image to 6 MiB. Hosts advertising `attachmentInlineFiles` accept `relativePath` for generic files and omit the fixed count for a single WSS send. The legacy count remains five inline objects. Both formats share 23 MiB of combined Base64 within a 24 MiB request. See [browser contract](chat2-host-frontend-handoff.md#files-in-a-single-websocket-message). |
+| `runs.create` attachments | Send `{type,mimeType,fileName,content}` on one WSS request. `attachmentInlineFiles.delivery:"native"` enables ordinary files and ZIP alongside images through native `chat.send.attachments`. Pack each folder as one ZIP. Defaults are 5 MiB per file or image, up to ten images, 23 MiB combined Base64, and a 24 MiB frame. The legacy inline flow retains its five-item and 6 MiB image limits. See [browser contract](chat2-host-frontend-handoff.md#files-in-a-single-websocket-message). |
 | `attachments.prepare`, `runs.create.attachmentIds` | Opt-in on the authenticated Host instance Chat WebSocket. Prepare with `threadId`, `relativePath`, `sizeBytes` and PUT the raw bytes with the returned scoped token. Submit up to 50 IDs, 64 MiB per file and 128 MiB total, with a 15-minute staging TTL. The inline field can be used in the same turn. See [browser contract](chat2-host-frontend-handoff.md#private-binary-upload). |
 | `resources.get` | Obtain `resourceId` from message history. History and resource metadata include purpose, filename, MIME and size when known. `offset` and `length` (up to 128 KiB) read a base64 chunk including total size and SHA-256. Check the hash remains constant across chunks. No public Host media URL is created. |
 
@@ -181,6 +181,10 @@ view 首次默认 compact；后续省略时继承 cursor/ref，显式改变 view
 ```
 
 内容块：text、reasoning、tool_call、tool_result、resource、notice。
+
+历史用户图片有明确的原图与预览关联时，只返回一个原图 `resource` 块。块的
+`resourceId` 读取原图，可选的 `previewResourceId` 用同一 `resources.get` 读取预览。
+两者字节相同时共用原图资源 ID。分页与单条补读使用相同的资源 ID。
 工具默认只保留名称、短命令和明确状态；不返回 thinkingSignature。
 历史记录的生成是否结束不能仅由存盘推断，所以默认为 unknown；工具调用、结果及图片引用仍保留。
 reachedUser 不表示整个对话完成；快照也不是事件重放 watermark。
