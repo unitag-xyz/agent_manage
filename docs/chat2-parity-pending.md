@@ -5,29 +5,16 @@
 The tested OpenClaw build limits a native WebSocket message to 25 MiB.
 A single 20 MiB attachment needs about 26.7 MiB in base64, before the RPC
 envelope. Browser-side chunking does not remove that upstream limit.
-The current native `chat.send` normalizer accepts base64 content, not a
-reference to a staged file. Keep the small inline path unchanged until
-the receiving runtime supports a staged attachment reference.
+Native `chat.send` accepts inline images as Base64. Manager delivers generic
+files on a private runtime volume and gives OpenClaw the native read paths.
+Opt-in [single-message WSS files](chat2-host-frontend-handoff.md#files-in-a-single-websocket-message)
+share the existing byte budgets of 23 MiB combined Base64 and 24 MiB per Chat2
+request. Legacy flows retain their attachment count. The independent
+[private HTTPS upload](chat2-host-frontend-handoff.md#private-binary-upload)
+uses thread-scoped IDs and accommodates larger files. Both flows share
+`clientRequestId` Operation deduplication. Resumable upload is outside the
+current contract.
 
-The current release uses inline sends only: up to five files, 23 MiB of combined
-base64 and a 24 MiB Chat2 message. The Gateway and Manager use independent
-admission limits. A 20 MiB raw file is not supported in this mode.
-
-If full legacy attachment capacity is needed later, a potential separate project
-streams authenticated chunks into runtime-local staging.
-At creation, bind the upload to the authenticated owner, runtime, current
-container generation and opaque thread. Cap at five files per turn,
-20 MiB per file, with an aggregate per-runtime quota and a short expiry.
-Make offset retries idempotent, reject divergent overlap, and verify size
-and SHA-256 before the attachment can be referenced. The browser receives
-only an opaque ID, never a path or public URL.
-
-At send, consume IDs under the same authorization and the existing
-`clientRequestId` Operation. Reject cross-thread and stale-generation
-references before dispatch. OpenClaw must consume the staged content inside
-the target instance without rebuilding a base64 WebSocket frame. Validate
-cleanup, retries, interrupted uploads and revoked sessions before rollout.
-No staged-file reader or alternate public route is enabled.
 The OpenResponses endpoint is not an equivalent replacement: it assigns a new
 response ID internally and can abort its agent command when the HTTP client
 disconnects. It does not preserve the current Chat2 deduplication and reconnect

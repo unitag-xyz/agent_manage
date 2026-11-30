@@ -170,6 +170,23 @@ ticket enforcement. No paid model call, deployment or publication is implied.
 The local source freeze is recorded in
 [`v1-shared-host-source-manifest.json`](v1-shared-host-source-manifest.json).
 
+## Chat2 attachment volume
+
+Both binary transports use the attachment volume. Provision a dedicated
+directory at `<mountRoot>/attachments` for the current binding. Manager must
+own it, have write access and see mode `0711`. Keep its parents link-free,
+deployment-owned and non-writable by tenants. Mount the same directory
+read-only for the intended runtime at `/home/node/.openclaw/chat2-attachments`,
+outside every public document root. Verify that the Agent tool namespace can
+read it, including sandbox mounts where applicable. Use a separate volume
+for each runtime and binding generation.
+
+For the single-message WSS transport, set `"attachmentInlineFiles": true`
+in the trusted binding (or in the single-container `platformSandbox` profile).
+Keep the existing `chat.instance` grant and ensure Edge and Host allow a
+24 MiB WebSocket message through the existing Chat route. Only set
+`"attachmentUploads": true` when the HTTPS route is also available.
+
 ## Chat2 binary upload deployment
 
 Enable only after the public route and runtime volume are ready.
@@ -189,14 +206,7 @@ Enable only after the public route and runtime volume are ready.
    tokens or bodies in proxy logs. Manager rechecks the originating Chat
    grant, thread ownership and binding on upload. VPSManagement can keep the
    current `chat.instance` ticket exchange.
-3. Provision a dedicated directory at `<mountRoot>/attachments` for the
-   current binding. It must be writable by Manager, owned by its effective
-   UID, and have mode `0711` beneath deployment-owned, non-writable-by-tenant,
-   link-free parents. Mount the same directory read-only for the intended
-   runtime at `/home/node/.openclaw/chat2-attachments`. Keep it outside every
-   public document root. Verify the native Agent's tool execution namespace
-   can read that native path, including sandbox mounts where applicable.
-   Do not reuse the backing directory across runtimes or binding generations.
+3. Provision the [attachment volume](#chat2-attachment-volume).
 4. Set `"attachmentUploads": true` in the trusted OpenClaw binding when
    provisioning that generation (or in the single-container
    `platformSandbox` profile). The field is optional and defaults to false.

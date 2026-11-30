@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.0.016 - 2026-11-30
+
+- Add opt-in single-message Chat2 WebSocket file and directory attachments. Enabled runtimes use the existing byte budgets without a fixed attachment count. ZIP files stay intact and directory entries retain their paths. Existing inline and HTTPS clients keep their published limits when using the legacy flows.
+
 ## 1.0.015 - 2026-11-30
 
 - Add opt-in Chat2 binary uploads for ZIP files, ordinary files and directory trees. Uploads use short-lived, thread-scoped IDs and a private Host volume. Chat2 user message projections expose relative attachment names and keep the native upload manifest private. The existing inline attachment path remains available. Enable the Host and Edge route and volume before advertising the new capability.

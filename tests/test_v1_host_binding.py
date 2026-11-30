@@ -179,7 +179,14 @@ class HostBindingTest(unittest.IsolatedAsyncioTestCase):
         a.publish.assert_not_awaited()
 
     async def test_chat2_binary_upload_to_openclaw(self):
+        await self.check_chat2_file_delivery(over_websocket=False)
+
+    async def test_chat2_inline_files_to_openclaw(self):
+        await self.check_chat2_file_delivery(over_websocket=True)
+
+    async def check_chat2_file_delivery(self, *, over_websocket):
         from agent_manage.core.attachment_uploads import CAPABILITY
+        from agent_manage.core.service import INLINE_FILE_CAPABILITY
         from agent_manage.adapters.openclaw.upload_delivery import NATIVE_ROOT
         from agent_manage.platform_runtime import PlatformRuntimePool
 
@@ -195,7 +202,8 @@ class HostBindingTest(unittest.IsolatedAsyncioTestCase):
         generation = "a" * 64
         pool = PlatformRuntimePool(self.root / "uploads-ledger", "agent-manager", {
             "instanceIdentify": "one", "bindingId": generation, "mountRoot": str(root),
-            "gatewayOrigin": "https://local-chat.invalid", "attachmentUploads": True})
+            "gatewayOrigin": "https://local-chat.invalid",
+            ("attachmentInlineFiles" if over_websocket else "attachmentUploads"): True})
         runner = web.AppRunner(create_app(self.service(), pool))
         await runner.setup()
         self.addAsyncCleanup(runner.cleanup)
@@ -241,10 +249,18 @@ class HostBindingTest(unittest.IsolatedAsyncioTestCase):
 
                 async with await chat("owner") as owner, await chat("other-account") as intruder:
                     capabilities = await rpc(owner, "capabilities.get")
-                    self.assertEqual(CAPABILITY, capabilities["result"]["attachmentUploads"])
+                    capability = "attachmentInlineFiles" if over_websocket else "attachmentUploads"
+                    other_capability = "attachmentUploads" if over_websocket else "attachmentInlineFiles"
+                    self.assertEqual(INLINE_FILE_CAPABILITY if over_websocket else CAPABILITY, capabilities["result"][capability])
+                    self.assertNotIn(other_capability, capabilities["result"])
                     self.assertEqual("inline", capabilities["result"]["attachments"]["mode"])
+                    if over_websocket:
+                        self.assertNotIn("maxCount", capabilities["result"]["attachments"])
+                        self.assertNotIn("maxCount", capabilities["result"]["attachmentInlineFiles"])
+                    else:
+                        self.assertEqual(5, capabilities["result"]["attachments"]["maxCount"])
                     delivery.chmod(0o700)
-                    self.assertNotIn("attachmentUploads", (await rpc(owner, "capabilities.get"))["result"])
+                    self.assertNotIn(capability, (await rpc(owner, "capabilities.get"))["result"])
                     delivery.chmod(0o711)
                     target = next(iter(pool.services.values())).adapter("one")
                     agent = target.agents()[0]["agentId"]
@@ -254,39 +270,68 @@ class HostBindingTest(unittest.IsolatedAsyncioTestCase):
                         with zipfile.ZipFile(archive, "w") as zipped:
                             zipped.writestr("source.txt", b"z" * 1024 * 1024)
                         content = archive.getvalue()
-                    for name in ("/tmp/file", "folder/../x", "folder//x", "folder\\x", "folder/."):
-                        rejected = await rpc(owner, "attachments.prepare", threadId=thread,
-                                             relativePath=name, sizeBytes=len(content))
-                        self.assertEqual("INVALID_ARGUMENT", rejected["error"]["code"], rejected)
-                    prepared = await rpc(owner, "attachments.prepare", threadId=thread,
-                                         relativePath="project/assets/source.zip", sizeBytes=len(content))
-                    self.assertTrue(prepared["ok"], prepared)
-                    upload = prepared["result"]
-                    self.assertGreater(upload["expiresAt"], int(time.time() * 1000) + 890_000)
-                    identifier = upload["attachmentId"]
-                    endpoint = "http://manager/v1/platform/ws/attachments/" + identifier
-                    headers = {"Content-Type": "application/octet-stream", "X-Chat-Runtime-Id": "one",
-                               "X-Chat-Binding-Id": generation, "Authorization": "Bearer " + upload["uploadToken"]}
-                    async with client.put(endpoint, headers={**headers, "X-Chat-Binding-Id": "c" * 64},
-                                          data=io.BytesIO(content)) as response:
-                        self.assertEqual(401, response.status)
-                    async with client.put(endpoint, headers={**headers, "X-Chat-Runtime-Id": "two"},
-                                          data=io.BytesIO(content)) as response:
-                        self.assertEqual(401, response.status)
-                    async with client.put(endpoint, headers=headers, data=io.BytesIO(content + b"x")) as response:
-                        self.assertEqual(413, response.status)
-                    for data in (content, b"x" * len(content)):
-                        async with client.put(endpoint, headers=headers, data=io.BytesIO(data), allow_redirects=False) as response:
-                            self.assertEqual(204, response.status, await response.text())
-                    self.assertEqual([], list(delivery.iterdir()))
+                    legacy_image = {"type": "image", "mimeType": "image/png", "fileName": "small.png",
+                                    "content": "aGVsbG8="}
+                    expected_files = {"project/assets/source.zip": content}
                     params = {"threadId": thread, "message": "Inspect the archive", "expectedCurrentSegmentId": None,
-                              "attachmentIds": [identifier], "clientRequestId": "send-once",
-                              "attachments": [{"type": "image", "mimeType": "image/png", "fileName": "small.png",
-                                               "content": "aGVsbG8="}]}
-                    for ws, attempt in ((intruder, params), (owner, {**params, "threadId": another,
-                                                                    "clientRequestId": "wrong-thread"})):
-                        denied = await operation(ws, await rpc(ws, "runs.create", **attempt))
-                        self.assertEqual(("failed", "ATTACHMENT_UNAVAILABLE"), (denied["status"], denied["error"]["code"]))
+                              "clientRequestId": "send-once", "attachments": [legacy_image]}
+                    hidden_values = []
+                    if over_websocket:
+                        async def check_rejection(attachments, error):
+                            result = await rpc(owner, "runs.create", **{**params, "attachments": attachments})
+                            self.assertEqual(error, result["error"]["code"], result)
+
+                        def inline_file(path, data):
+                            return {"type": "file", "mimeType": "application/octet-stream", "fileName": path.split("/")[-1],
+                                    "relativePath": path, "content": base64.b64encode(data).decode()}
+
+                        disabled = await rpc(owner, "attachments.prepare", threadId=thread,
+                                             relativePath="file.zip", sizeBytes=1)
+                        self.assertEqual("UNSUPPORTED", disabled["error"]["code"], disabled)
+                        expected_files.update({"project/docs/说明.txt": b"Read me",
+                                               "project/docs/index.txt": b"Index", "project/empty": b"",
+                                               "project/docs/extra.txt": b"Extra", "project/license.txt": b"License"})
+                        files = [inline_file(path, data) for path, data in expected_files.items()]
+                        await check_rejection([inline_file("project/../unsafe", b"x")], "INVALID_ARGUMENT")
+                        await check_rejection([{**files[1], "fileName": "different"}], "INVALID_ARGUMENT")
+                        await check_rejection([{**files[1], "content": "AB=C"}], "INVALID_ARGUMENT")
+                        await check_rejection([files[0], inline_file("project", b"x")], "INVALID_ARGUMENT")
+                        await check_rejection([files[0], files[0]], "INVALID_ARGUMENT")
+                        params["attachments"].extend(files)
+                    else:
+                        capped = await rpc(owner, "runs.create", **{**params, "attachments": [legacy_image] * 6})
+                        self.assertEqual("INVALID_ARGUMENT", capped["error"]["code"], capped)
+                        for name in ("/tmp/file", "folder/../x", "folder//x", "folder\\x", "folder/."):
+                            rejected = await rpc(owner, "attachments.prepare", threadId=thread,
+                                                 relativePath=name, sizeBytes=len(content))
+                            self.assertEqual("INVALID_ARGUMENT", rejected["error"]["code"], rejected)
+                        prepared = await rpc(owner, "attachments.prepare", threadId=thread,
+                                             relativePath="project/assets/source.zip", sizeBytes=len(content))
+                        self.assertTrue(prepared["ok"], prepared)
+                        upload = prepared["result"]
+                        self.assertGreater(upload["expiresAt"], int(time.time() * 1000) + 890_000)
+                        identifier = upload["attachmentId"]
+                        endpoint = "http://manager/v1/platform/ws/attachments/" + identifier
+                        headers = {"Content-Type": "application/octet-stream", "X-Chat-Runtime-Id": "one",
+                                   "X-Chat-Binding-Id": generation, "Authorization": "Bearer " + upload["uploadToken"]}
+                        async with client.put(endpoint, headers={**headers, "X-Chat-Binding-Id": "c" * 64},
+                                              data=io.BytesIO(content)) as response:
+                            self.assertEqual(401, response.status)
+                        async with client.put(endpoint, headers={**headers, "X-Chat-Runtime-Id": "two"},
+                                              data=io.BytesIO(content)) as response:
+                            self.assertEqual(401, response.status)
+                        async with client.put(endpoint, headers=headers, data=io.BytesIO(content + b"x")) as response:
+                            self.assertEqual(413, response.status)
+                        for data in (content, b"x" * len(content)):
+                            async with client.put(endpoint, headers=headers, data=io.BytesIO(data), allow_redirects=False) as response:
+                                self.assertEqual(204, response.status, await response.text())
+                        self.assertEqual([], list(delivery.iterdir()))
+                        params["attachmentIds"] = [identifier]
+                        hidden_values.extend((upload["uploadToken"], identifier))
+                        for ws, attempt in ((intruder, params), (owner, {**params, "threadId": another,
+                                                                        "clientRequestId": "wrong-thread"})):
+                            denied = await operation(ws, await rpc(ws, "runs.create", **attempt))
+                            self.assertEqual(("failed", "ATTACHMENT_UNAVAILABLE"), (denied["status"], denied["error"]["code"]))
                     self.assertNotIn("chat.send", [call.args[0] for call in native.await_args_list])
 
                     accepted = await rpc(owner, "runs.create", **params)
@@ -296,14 +341,16 @@ class HostBindingTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(done["operationId"], replay["result"]["operationId"])
                     sends = [call.args[1] for call in native.await_args_list if call.args[0] == "chat.send"]
                     self.assertEqual(1, len(sends))
-                    self.assertEqual(params["attachments"], sends[0]["attachments"])
-                    reference, = json.loads(sends[0]["message"].splitlines()[-1])
-                    self.assertEqual("project/assets/source.zip", reference["relativePath"])
-                    runtime_path = Path(reference["path"]).relative_to(NATIVE_ROOT)
-                    self.assertEqual(content, (delivery / runtime_path).read_bytes())
-                    self.assertEqual([delivery / runtime_path], [path for path in delivery.rglob("*") if path.is_file()])
+                    self.assertEqual([legacy_image], sends[0]["attachments"])
+                    manifest = json.loads(sends[0]["message"].splitlines()[-1])
+                    runtime_path = Path(manifest["directory"]).relative_to(NATIVE_ROOT)
+                    delivered = {path: delivery / runtime_path / path for path in manifest["files"]}
+                    actual_files = {path: source.read_bytes() for path, source in delivered.items()}
+                    self.assertEqual(expected_files, actual_files)
+                    self.assertEqual(sorted(delivered.values()), sorted(path for path in delivery.rglob("*") if path.is_file()))
                     self.assertNotIn(str(self.root), sends[0]["message"])
-                    self.assertNotIn(upload["uploadToken"], sends[0]["message"])
+                    for hidden in hidden_values:
+                        self.assertNotIn(hidden, sends[0]["message"])
 
                     text = sends[0]["message"]
                     manifest = text[len(params["message"]):]
@@ -321,7 +368,7 @@ class HostBindingTest(unittest.IsolatedAsyncioTestCase):
                         "type": "message", "id": mid, "parentId": parent, "message": value,
                     }) + "\n" for mid, parent, value in (("user-upload", None, native_message), ("large", "user-upload", large))))
                     segment = target.segment_id(thread, physical)
-                    public_attachments = [{"relativePath": "project/assets/source.zip"}]
+                    public_attachments = [{"relativePath": path} for path in expected_files]
                     async with await chat("owner") as reconnected:
                         page = await rpc(reconnected, "messages.list", threadId=thread, segmentId=segment, limit=2)
                         self.assertTrue(page["ok"], page)
@@ -342,7 +389,8 @@ class HostBindingTest(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(public_attachments, projected["attachments"])
                         self.assertEqual(params["message"], "".join(block["text"] for block in projected["content"]))
                         self.assertNotIn(NATIVE_ROOT, json.dumps(projected))
-                        self.assertNotIn(identifier, json.dumps(projected))
+                        for hidden in hidden_values:
+                            self.assertNotIn(hidden, json.dumps(projected))
 
     def test_chat2_projection_hides_clipped_upload_manifest(self):
         from agent_manage.adapters.openclaw.message_projection import message_dto
@@ -365,6 +413,28 @@ class HostBindingTest(unittest.IsolatedAsyncioTestCase):
         full = project(wrapped)
         self.assertEqual([{"relativePath": "project/notes.txt"}], full["attachments"])
         self.assertNotIn(NATIVE_ROOT, json.dumps(full))
+
+    def test_chat2_inline_file_base64_budget_counts_each_files_padding(self):
+        from agent_manage.core.service import INLINE_FILE_CAPABILITY, MAX_INLINE_ATTACHMENT_BASE64
+
+        service = build_service({"stateDirectory": str(self.root / "size-check")})
+        self.services.append(service)
+        params = {"runtimeId": "one"}
+        big = {"type": "file", "mimeType": "application/octet-stream", "fileName": "big.bin",
+               "relativePath": "folder/big.bin", "content": "YWFh" * (MAX_INLINE_ATTACHMENT_BASE64 // 4)}
+        one_byte = {**big, "fileName": "small", "relativePath": "folder/small", "content": "YQ=="}
+        image = {"type": "image", "mimeType": "image/png", "fileName": "small.png", "content": "YQ=="}
+
+        self.assertEqual(18_087_936, INLINE_FILE_CAPABILITY["maxFileBytes"])
+        service.validate_attachments({**params, "attachments": [big]})
+        almost_full = {**big, "content": big["content"][:-4]}
+        service.validate_attachments({**params, "attachments": [almost_full, one_byte]})
+        with self.assertRaises(APIError) as too_large:
+            service.validate_attachments({**params, "attachments": [almost_full, one_byte, image]})
+        self.assertEqual("REQUEST_TOO_LARGE", too_large.exception.code)
+        with self.assertRaises(APIError) as one_byte_over:
+            service.validate_attachments({**params, "attachments": [{**big, "content": big["content"] + "YQ=="}]})
+        self.assertEqual("REQUEST_TOO_LARGE", one_byte_over.exception.code)
 
     async def test_owner_sidebar_and_agent_switch_share_a_single_platform_socket(self):
         from agent_manage.platform_runtime import PlatformRuntimePool

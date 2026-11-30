@@ -1,5 +1,6 @@
 """Transport-independent authorization, admission and durable command dispatch."""
 import asyncio
+import base64
 import contextvars
 import json
 import logging
@@ -22,6 +23,12 @@ MAX_INLINE_ATTACHMENT_BASE64 = 23 * 1024 * 1024
 
 MAX_INLINE_ATTACHMENT_COUNT = 5
 LARGE_ATTACHMENT_OPERATIONS = threading.BoundedSemaphore(2)
+INLINE_FILE_CAPABILITY = {
+    "supportsRelativePaths": True,
+    "maxBase64Bytes": MAX_INLINE_ATTACHMENT_BASE64,
+    "maxRequestBytes": MAX_ATTACHMENT_REQUEST,
+    "maxFileBytes": MAX_INLINE_ATTACHMENT_BASE64 // 4 * 3,
+}
 
 
 class Workers:
@@ -166,7 +173,7 @@ class Service:
                 raise APIError("FORBIDDEN", "The Run has no matching Chat operation")
         return lease
 
-    def validate(self, request):
+    def validate(self, request, *, platform_lease=None):
         if not isinstance(request, dict) or not isinstance(request.get("requestId"), str) or not 1 <= len(request["requestId"]) <= 128:
             raise APIError("INVALID_ARGUMENT", "A requestId of 1-128 characters is required")
         if set(request) - {"requestId", "method", "params", "type"}:
@@ -236,37 +243,9 @@ class Service:
                     or len(identifiers) != len(set(identifiers))):
                 raise APIError("INVALID_ARGUMENT", "Invalid attachmentIds")
         if method == "runs.create" and "attachments" in params:
-            import base64
-            attachments = params["attachments"]
-            if not isinstance(attachments, list) or len(attachments) > MAX_INLINE_ATTACHMENT_COUNT:
-                raise APIError("INVALID_ARGUMENT", "At most five inline attachments are supported")
-            total = 0
             adapter = self.adapters.get(params["runtimeId"])
-            policy = getattr(adapter, "inline_attachments", None)
-            if attachments and adapter is not None and adapter.supported and policy is None:
-                raise APIError("UNSUPPORTED", "Runtime does not support inline attachments")
-            for item in attachments:
-                if not isinstance(item, dict) or item.keys() != {"type", "mimeType", "fileName", "content"}:
-                    raise APIError("INVALID_ARGUMENT", "Invalid attachment fields")
-                kind, mime, name, content = (item[key] for key in ("type", "mimeType", "fileName", "content"))
-                if (not isinstance(name, str) or not 1 <= len(name) <= 128 or name in (".", "..")
-                        or any(char in name for char in "/\\:") or not name.isprintable()
-                        or not isinstance(content, str) or not content
-                        or not isinstance(mime, str)
-                        or not (kind == "image" and (policy is None or mime in policy.image_types)
-                                or kind == "file" and (policy is None or mime in policy.file_types))):
-                    raise APIError("INVALID_ARGUMENT", "Invalid inline attachment")
-                total += len(content)
-                if total > MAX_INLINE_ATTACHMENT_BASE64:
-                    raise APIError("REQUEST_TOO_LARGE", "Inline attachments exceed the Chat budget")
-                try:
-                    decoded_bytes = len(base64.b64decode(content, validate=True))
-                    if not decoded_bytes:
-                        raise ValueError("empty attachment")
-                except ValueError as exc:
-                    raise APIError("INVALID_ARGUMENT", "Attachment content must be base64") from exc
-                if kind == "image" and policy is not None and decoded_bytes > policy.max_image_bytes:
-                    raise APIError("REQUEST_TOO_LARGE", policy.image_limit_message)
+            many = not params.get("attachmentIds") and self.inline_files_allowed(adapter, platform_lease)
+            self.validate_attachments(params, max_count=None if many else MAX_INLINE_ATTACHMENT_COUNT)
         if "omitThinking" in params and type(params["omitThinking"]) is not bool:
             raise APIError("INVALID_ARGUMENT", "omitThinking must be a boolean")
         if "options" in params and not isinstance(params["options"], dict):
@@ -277,24 +256,78 @@ class Service:
             raise APIError("INVALID_ARGUMENT", "Unknown message projection")
         return method, params
 
-    async def dispatch(self, lease, request, *, uploads=None):
+    def validate_attachments(self, params, *, max_count=MAX_INLINE_ATTACHMENT_COUNT):
+        attachments = params["attachments"]
+        if not isinstance(attachments, list):
+            raise APIError("INVALID_ARGUMENT", "Attachments must be an array")
+        if max_count is not None and len(attachments) > max_count:
+            raise APIError("INVALID_ARGUMENT", "At most five inline attachments are supported")
+
+        fields = {"type", "mimeType", "fileName", "content"}
+        adapter = self.adapters.get(params["runtimeId"])
+        policy = getattr(adapter, "inline_attachments", None)
+        total, paths = 0, []
+        for item in attachments:
+            if not isinstance(item, dict) or item.keys() not in (fields, fields | {"relativePath"}):
+                raise APIError("INVALID_ARGUMENT", "Invalid attachment fields")
+            kind, mime, name, content = (item[key] for key in ("type", "mimeType", "fileName", "content"))
+            if not isinstance(content, str) or not isinstance(mime, str):
+                raise APIError("INVALID_ARGUMENT", "Invalid inline attachment")
+            total += len(content)
+            if total > MAX_INLINE_ATTACHMENT_BASE64:
+                raise APIError("REQUEST_TOO_LARGE", "Inline attachments exceed the Chat budget")
+            is_inline_file = "relativePath" in item
+            if is_inline_file:
+                path = attachment_uploads.relative_path(item["relativePath"])
+                if kind != "file" or mime != "application/octet-stream" or name != path[-1]:
+                    raise APIError("INVALID_ARGUMENT", "Invalid inline file type or filename")
+                paths.append(path)
+            else:
+                if adapter is not None and adapter.supported and policy is None:
+                    raise APIError("UNSUPPORTED", "Runtime does not support legacy inline attachments")
+                if (not isinstance(name, str) or not 1 <= len(name) <= 128 or name in (".", "..")
+                        or any(char in name for char in "/\\:") or not name.isprintable()
+                        or not (kind == "image" and (policy is None or mime in policy.image_types)
+                                or kind == "file" and (policy is None or mime in policy.file_types))):
+                    raise APIError("INVALID_ARGUMENT", "Invalid inline attachment")
+            try:
+                decoded_bytes = len(base64.b64decode(content, validate=True))
+                if is_inline_file:
+                    if len(content) % 4 or decoded_bytes != attachment_uploads.InlineFileSource(path, content).size:
+                        raise ValueError("invalid padding")
+                elif not decoded_bytes:
+                    raise ValueError("empty attachment")
+            except ValueError as exc:
+                raise APIError("INVALID_ARGUMENT", "Attachment content must be base64") from exc
+            if kind == "image" and policy is not None and decoded_bytes > policy.max_image_bytes:
+                raise APIError("REQUEST_TOO_LARGE", policy.image_limit_message)
+        if paths and params.get("attachmentIds"):
+            raise APIError("INVALID_ARGUMENT", "Inline files and attachmentIds belong to separate upload modes")
+        attachment_uploads.check_paths(paths)
+
+    async def dispatch(self, lease, request, *, uploads=None, platform=False, large_frame=False):
         started = time.monotonic()
         request_id = request.get("requestId") if isinstance(request, dict) else None
         method = None
         release_attachment_slot = False
         try:
-            method, params = self.validate(request)
+            platform_lease = lease if platform else None
+            method, params = self.validate(request, platform_lease=platform_lease)
             lease = self.authorize(lease, method, params)
             if self.closed:
                 raise APIError("NOT_READY", "Manager is shutting down")
             if METHODS[method].write:
                 if len(self.tasks) >= 16:
                     raise APIError("BUSY", "Command capacity reached", retryable=True)
-                if method == "runs.create" and sum(len(item["content"]) for item in params.get("attachments", ())) > 1024 * 1024:
+                if method == "runs.create" and (large_frame
+                        or sum(len(item["content"]) for item in params.get("attachments", ())) > 1024 * 1024):
                     release_attachment_slot = LARGE_ATTACHMENT_OPERATIONS.acquire(blocking=False)
                     if not release_attachment_slot:
                         raise APIError("BUSY", "Large attachment capacity reached", retryable=True)
                 adapter = self.adapter(params["runtimeId"])
+                if method == "runs.create" and any("relativePath" in item for item in params.get("attachments", ())):
+                    if not self.inline_files_allowed(adapter, lease if platform else None):
+                        raise APIError("UNSUPPORTED", "Inline files are unavailable for this Chat connection")
                 if params.get("attachmentIds") and not self.uploads_allowed(uploads, adapter, lease):
                     raise APIError("UNSUPPORTED", "Binary uploads are unavailable for this Chat connection")
                 agent = adapter.resolve_scope(method, params) if METHODS[method].scope != "runtime" else None
@@ -312,7 +345,7 @@ class Service:
                         release_attachment_slot = False
                 result = operation
             else:
-                result = await self.read(lease, method, params, uploads=uploads)
+                result = await self.read(lease, method, params, uploads=uploads, platform=platform)
             # Recheck even if expiry/revocation happened while native I/O was in flight.
             lease = self.authorize(lease, method, params)
             return {"requestId": request_id, "ok": True, "result": result, "authContext": lease.public(),
@@ -355,6 +388,17 @@ class Service:
             self.store.finish(operation_id, "running")
             adapter = self.adapter(params["runtimeId"])
             native_params = {**params, "_operationId": operation_id}
+            if method == "runs.create":
+                attachments = params.get("attachments", ())
+                files = [attachment_uploads.InlineFileSource(attachment_uploads.relative_path(item["relativePath"]), item["content"])
+                         for item in attachments if "relativePath" in item]
+                if files:
+                    native_params["_attachmentSources"] = files
+                    inline_attachments = [item for item in attachments if "relativePath" not in item]
+                    if inline_attachments:
+                        native_params["attachments"] = inline_attachments
+                    else:
+                        native_params.pop("attachments")
             if method == "runs.create" and params.get("attachmentIds"):
                 agent = adapter.resolve_scope(method, params)
                 with uploads.sources(lease, adapter, params, agent) as sources:
@@ -374,15 +418,24 @@ class Service:
             CURRENT_WRITE_GUARD.reset(guard_token)
 
     @staticmethod
-    def uploads_allowed(uploads, adapter, lease):
-        return (uploads is not None and lease.context.get("platformInstanceChat") is True
+    def attachment_delivery_allowed(adapter, lease):
+        return (lease.context.get("platformInstanceChat") is True
                 and adapter.supported and getattr(adapter, "instance_chat", False)
                 and getattr(adapter, "host_isolation", None) is not None
                 and getattr(adapter, "upload_delivery", None) is not None
-                and ("*" in lease.context["actions"] or
-                     {"attachments.prepare", "runs.create"}.issubset(lease.context["actions"])))
+                and "*" in lease.context["agentIds"]
+                and ("*" in lease.context["actions"] or "runs.create" in lease.context["actions"]))
 
-    async def read(self, lease, method, params, *, uploads=None):
+    def inline_files_allowed(self, adapter, lease):
+        return (adapter is not None and lease is not None and self.attachment_delivery_allowed(adapter, lease)
+                and getattr(adapter, "inline_attachment_files", False) and adapter.upload_delivery.available())
+
+    def uploads_allowed(self, uploads, adapter, lease):
+        return (uploads is not None and self.attachment_delivery_allowed(adapter, lease)
+                and getattr(adapter, "http_attachment_uploads", False)
+                and ("*" in lease.context["actions"] or "attachments.prepare" in lease.context["actions"]))
+
+    async def read(self, lease, method, params, *, uploads=None, platform=False):
         if method == "system.info":
             from .. import __version__
             return {"apiVersion": "1.0", "implementationVersion": __version__, "epoch": self.epoch,
@@ -408,15 +461,18 @@ class Service:
                 value["authorized"] = "*" in lease.context["actions"] or action in lease.context["actions"]
                 if action in METHODS and METHODS[action].scope == "runtime" and "*" not in lease.context["agentIds"]:
                     value["authorized"] = False
+            run_ready = result["methods"].get("runs.create", {}).get("readiness") == "ready"
+            inline_files = platform and run_ready and self.inline_files_allowed(adapter, lease)
             policy = getattr(adapter, "inline_attachments", None)
             if (policy is not None and getattr(adapter, "instance_chat", False) and "*" in lease.context["agentIds"]
                     and result["methods"]["runs.create"]["authorized"]):
-                result["attachments"] = {"mode": "inline", "maxCount": MAX_INLINE_ATTACHMENT_COUNT,
+                result["attachments"] = {"mode": "inline",
                     "maxBase64Bytes": MAX_INLINE_ATTACHMENT_BASE64, "maxImageBytes": policy.max_image_bytes,
                     "maxRequestBytes": MAX_ATTACHMENT_REQUEST,
                     "mimeTypes": [*policy.image_types, *policy.file_types]}
+                if not inline_files:
+                    result["attachments"]["maxCount"] = MAX_INLINE_ATTACHMENT_COUNT
             upload_supported = self.uploads_allowed(uploads, adapter, lease) and adapter.upload_delivery.available()
-            run_ready = result["methods"].get("runs.create", {}).get("readiness") == "ready"
             result["methods"]["attachments.prepare"] = {
                 "support": "adapted" if upload_supported else "unsupported",
                 "readiness": "ready" if upload_supported and run_ready else "unavailable",
@@ -424,6 +480,8 @@ class Service:
             }
             if upload_supported and run_ready:
                 result["attachmentUploads"] = dict(attachment_uploads.CAPABILITY)
+            if inline_files:
+                result["attachmentInlineFiles"] = dict(INLINE_FILE_CAPABILITY)
             return result
         if method == "runtimes.get":
             return self.runtime_info(adapter)

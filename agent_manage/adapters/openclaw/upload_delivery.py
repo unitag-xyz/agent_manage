@@ -7,7 +7,7 @@ import shutil
 import stat
 import time
 
-from ...core.attachment_uploads import CHUNK_BYTES
+from ...core.attachment_uploads import check_paths
 from ...core.errors import APIError
 from .upload_message import BATCH_NAME, NATIVE_ROOT
 
@@ -47,6 +47,7 @@ class OpenClawUploadDelivery:
             return False
 
     def deliver(self, sources):
+        check_paths([source.parts for source in sources])
         try:
             root = self.open_root()
             try:
@@ -88,13 +89,7 @@ class OpenClawUploadDelivery:
                     if parent.parts:
                         pending.joinpath(parent).chmod(0o755)
                 with destination.open("xb") as output:
-                    offset = 0
-                    while offset < source.size:
-                        chunk = os.pread(source.descriptor, min(CHUNK_BYTES, source.size - offset), offset)
-                        if not chunk:
-                            raise OSError("Staged attachment ended early")
-                        output.write(chunk)
-                        offset += len(chunk)
+                    source.write_to(output)
                     os.fchmod(output.fileno(), 0o644)
             pending.chmod(0o755)
             pending.rename(self.directory / name)
@@ -102,5 +97,4 @@ class OpenClawUploadDelivery:
             shutil.rmtree(pending)
             raise
 
-        return [{"relativePath": "/".join(source.parts), "path": "/".join((NATIVE_ROOT, name, *source.parts))}
-                for source in sources]
+        return {"directory": f"{NATIVE_ROOT}/{name}", "files": ["/".join(source.parts) for source in sources]}

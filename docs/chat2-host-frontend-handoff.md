@@ -18,8 +18,9 @@ Small attachments can be sent inline on the existing WebSocket:
 }}
 ```
 
-Inline limits: five items; 23 MiB of combined base64 text (17.25 MiB of original
-content), 24 MiB including JSON, 6 MiB per image. Supported declared types
+Inline limits are 23 MiB of combined base64 text (17.25 MiB of original
+content), 24 MiB including JSON and 6 MiB per image. Legacy flows allow five
+inline items. Supported declared types
 are PNG, JPEG, WebP, GIF, PDF and plain text. No data-URL prefix, local
 paths, remote URLs or inline video uploads. Invalid types and base64 are rejected
 before dispatch; the native model may impose a lower limit.
@@ -30,6 +31,42 @@ instance grant returns the normal method catalog and an optional
 If an older deployment rejects discovery or omits the field, do not infer that
 the large limit is enabled. Use deployment configuration or keep conservative
 legacy limits. The gateway can be configured with a lower request limit.
+
+### Files in a single WebSocket message
+
+Manager 1.0.016 can carry ordinary files, ZIP files and directory entries in
+the same `runs.create` as existing inline images. Enable this UI when
+`capabilities.get` returns:
+
+```json
+{"attachmentInlineFiles":{"supportsRelativePaths":true,"maxBase64Bytes":24117248,"maxRequestBytes":25165824,"maxFileBytes":18087936}}
+```
+
+In `runs.create.params.attachments`, keep the original four-field format for
+native inline attachments. Add a generic file as
+`{"type":"file","mimeType":"application/octet-stream","fileName":"notes.txt","relativePath":"project/notes.txt","content":"aGVsbG8="}`.
+Use just the basename for `relativePath` on a standalone file. The filename
+must match the last segment. For a directory send one entry per file and
+retain its slash-delimited relative path. ZIP is a single unchanged file.
+Empty files use an empty Base64 string. Submit these entries in one message.
+Use the independent HTTPS flow for requests that supply `attachmentIds`.
+
+When `attachmentInlineFiles` is present, both attachment capability objects
+omit `maxCount` and the WSS send has no fixed attachment count. A numeric
+`attachments.maxCount` from an older or disabled runtime still applies.
+The HTTPS reference flow retains its existing limits, including five inline
+items when sending `attachmentIds`. Native inline images retain their 6 MiB
+per-image limit. Sum `4 * ceil(sizeBytes / 3)`
+for every attachment, including images. That sum must fit 23 MiB, and the
+UTF-8 bytes of the complete JSON request must fit 24 MiB. A single generic
+file can be up to 18,087,936 bytes (17.25 MiB). For multiple files, the limit
+depends on each file's Base64 padding and the JSON overhead. Paths follow the
+same validation as the HTTPS flow below. User message projections return only
+the relative names as `attachments: [{relativePath}]` after the turn.
+
+The trusted Host profile must enable `attachmentInlineFiles` and provide the
+[attachment volume](v1-shared-host.md#chat2-attachment-volume). The Edge and
+Host must pass the existing large WSS message budget through to Manager.
 
 ### Private binary upload
 

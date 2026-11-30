@@ -2,7 +2,7 @@
 import json
 import re
 
-from ...core.attachment_uploads import MAX_COUNT, relative_path
+from ...core.attachment_uploads import relative_path
 from ...core.errors import APIError
 from ...core.store import canonical
 
@@ -10,19 +10,26 @@ NATIVE_ROOT = "/home/node/.openclaw/chat2-attachments"
 BATCH_NAME = r"(\d{1,12})-(\d{1,10})-([a-f0-9]{32})"
 HEADER = "[Chat2 user-uploaded files. Read the listed paths as needed for this request.]\n"
 SEPARATOR = "\n\n" + HEADER
-MANIFEST_PREFIX = '[{"path":"' + NATIVE_ROOT + "/"
+MANIFEST_PREFIXES = ('{"directory":"' + NATIVE_ROOT + "/", '[{"path":"' + NATIVE_ROOT + "/")
 
 
-def native_upload_message(text, files):
-    return text + SEPARATOR + canonical(files)
+def native_upload_message(text, manifest):
+    return text + SEPARATOR + canonical(manifest)
 
 
 def display_attachments(manifest):
-    if len(manifest) > 256 * 1024:
-        return []
     try:
         files = json.loads(manifest)
-        if not isinstance(files, list) or not 1 <= len(files) <= MAX_COUNT:
+        if isinstance(files, dict):
+            root = files.get("directory")
+            if (set(files) != {"directory", "files"} or not isinstance(root, str)
+                    or not root.startswith(NATIVE_ROOT + "/")
+                    or not re.fullmatch(BATCH_NAME, root[len(NATIVE_ROOT) + 1:])
+                    or not isinstance(files["files"], list)):
+                return []
+            return [{"relativePath": "/".join(relative_path(path))} for path in files["files"]]
+        # Continue projecting existing 1.0.015 transcripts.
+        if not isinstance(files, list) or not files:
             return []
         attachments = []
         for item in files:
@@ -46,7 +53,7 @@ def split_upload_text(text):
         body, separator, manifest = "", HEADER, text[len(HEADER):]
     # Match the generated suffix even when the native history RPC clipped its
     # JSON. A literal copy of the heading alone is ordinary user text.
-    if separator and manifest and (manifest.startswith(MANIFEST_PREFIX) or MANIFEST_PREFIX.startswith(manifest)):
+    if separator and manifest and any(manifest.startswith(prefix) or prefix.startswith(manifest) for prefix in MANIFEST_PREFIXES):
         return body, display_attachments(manifest)
     return text, []
 

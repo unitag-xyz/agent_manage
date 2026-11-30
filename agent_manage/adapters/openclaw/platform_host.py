@@ -15,9 +15,9 @@ from ...path_io import read_without_links
 
 class OpenClawPlatformHost:
     profile_fields = {"gatewayUrl", "executable", "gatewaySocket", "nativeVersion",
-                      "gatewayOrigin", "gatewayOriginDomain", "configRevisionPin", "attachmentUploads"}
+                      "gatewayOrigin", "gatewayOriginDomain", "configRevisionPin", "attachmentUploads", "attachmentInlineFiles"}
     shared_profile_fields = {"gatewayOriginDomain", "nativeVersion"}
-    shared_optional_profile_fields = {"attachmentUploads"}
+    shared_optional_profile_fields = {"attachmentUploads", "attachmentInlineFiles"}
 
     @staticmethod
     def shared_profile(profile, relay_root):
@@ -27,10 +27,12 @@ class OpenClawPlatformHost:
         self.instance = profile["instanceIdentify"]
         self.generation = profile["bindingId"]
         self.mount = mount
-        upload_enabled = profile.get("attachmentUploads", False)
-        if type(upload_enabled) is not bool:
-            raise ValueError("attachmentUploads must be a boolean")
-        self.upload_delivery = OpenClawUploadDelivery(mount / "attachments") if upload_enabled else None
+        self.http_uploads = profile.get("attachmentUploads", False)
+        self.inline_files = profile.get("attachmentInlineFiles", False)
+        if type(self.http_uploads) is not bool or type(self.inline_files) is not bool:
+            raise ValueError("Attachment transport flags must be booleans")
+        self.upload_delivery = (OpenClawUploadDelivery(mount / "attachments")
+                                if self.http_uploads or self.inline_files else None)
         self.origin_domain = profile.get("gatewayOriginDomain")
         if ("gatewayOrigin" in profile) == ("gatewayOriginDomain" in profile):
             raise ValueError("Configure exactly one native Gateway Origin source")
@@ -110,6 +112,8 @@ class OpenClawPlatformHost:
         adapter.gateway.unix_socket = self.gateway_socket
         adapter.gateway.paused = idle
         adapter.upload_delivery = self.upload_delivery
+        adapter.http_attachment_uploads = self.http_uploads
+        adapter.inline_attachment_files = self.inline_files
 
     async def verify_grant(self, grant):
         await asyncio.to_thread(self.verify_native_origin)

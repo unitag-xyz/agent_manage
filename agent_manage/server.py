@@ -305,11 +305,13 @@ def create_app(service, platform_pool=None, platform_release=None):
                     current = service.auth.authenticate(lease.token)
                 await send({**event, "authContext": current.public()}, item_generation, current)
 
-        async def handle(frame, captured_lease, captured_generation):
+        async def handle(frame, captured_lease, captured_generation, large):
             try:
-                method, params = service.validate(frame)
-                service.authorize(captured_lease, method, params)
-                scope = (params.get("runtimeId"), params.get("threadId"))
+                method = frame.get("method")
+                if method in ("events.subscribe", "sessions.subscribe", "events.unsubscribe", "sessions.unsubscribe"):
+                    method, params = service.validate(frame)
+                    service.authorize(captured_lease, method, params)
+                    scope = (params.get("runtimeId"), params.get("threadId"))
                 if method in ("events.subscribe", "sessions.subscribe"):
                     if scope not in subscriptions and len(subscriptions) >= 32:
                         raise APIError("BUSY", "Subscription limit reached")
@@ -327,7 +329,8 @@ def create_app(service, platform_pool=None, platform_release=None):
                     remove_subscription(scope)
                     response = {"requestId": frame["requestId"], "ok": True, "result": {"unsubscribed": True}, "authContext": captured_lease.public()}
                 else:
-                    response = await service.dispatch(captured_lease, frame, uploads=uploads if platform else None)
+                    response = await service.dispatch(captured_lease, frame, uploads=uploads if platform else None,
+                                                      platform=platform, large_frame=large)
                     if method == "chat.sidebar" and sidebar_template and response.get("ok"):
                         agent_id, template_identify = sidebar_template
                         for row in response["result"]["items"]:
@@ -335,7 +338,7 @@ def create_app(service, platform_pool=None, platform_release=None):
                                 row["templateIdentify"] = template_identify
                                 break
                     if method == "chat.sidebar" and sidebar_installations and response.get("ok"):
-                        adapter = service.adapter(params["runtimeId"])
+                        adapter = service.adapter(frame["params"]["runtimeId"])
                         targets = {native: platform for native, platform, _ in sidebar_installations}
                         resolver = getattr(adapter, "resolve_installed_agents", None)
                         resolved = await service.read_workers(resolver, targets) if resolver is not None else {}
@@ -431,7 +434,7 @@ def create_app(service, platform_pool=None, platform_release=None):
                     if len(in_flight) >= 8:
                         await send({"type": "response", **service.error_response(lease, frame.get("requestId"), APIError("BUSY", "Connection request limit reached", retryable=True))})
                         continue
-                    task = asyncio.create_task(handle(frame, lease, generation))
+                    task = asyncio.create_task(handle(frame, lease, generation, large))
                     in_flight.add(task)
                     task.add_done_callback(in_flight.discard)
                 else:
