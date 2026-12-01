@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 1.0.018 - 2026-12-01
+
+- Add opt-in Host installation sessions observable in Chat2. Instruction-only
+  setup can finish on its own successful run; script and website delivery
+  require separate evidence. This does not enable the feature on existing Hosts.
+- Recover ordinary install/start hook failures in the same Chat2 installation
+  thread after diagnosis. Resume from the failed hook without replaying a
+  successful install; stop on explicit blockers or repeated lack of progress.
+
 ## 1.0.017 - 2026-11-30
 
 - Pair user-uploaded image previews with their originals in Chat2 history and resolve inbound media references for original downloads.

@@ -67,7 +67,10 @@ class OpenClawPlatformHost:
         return bool(self.gateway_socket)
 
     def registration(self, grant=None):
-        config_path = self.mount / "config/openclaw.json"
+        return self._registration(grant, self.mount / "config", self.mount / "workspace")
+
+    def _registration(self, grant, config_directory, workspace_directory):
+        config_path = config_directory / "openclaw.json"
         instance_chat = grant is None or grant.instance_chat
         bindings = []
         if not instance_chat:
@@ -80,8 +83,8 @@ class OpenClawPlatformHost:
             **({"externalNativeVersion": self.native_version} if self.native_version else {}),
             "hostBinding": {"bindingId": self.generation, "nativeConfigPath": "/home/node/.openclaw/openclaw.json",
                 **({"configRevisionPin": self.revision_pin} if self.revision_pin is not None else {}),
-                "pathMappings": [{"native": "/home/node/.openclaw", "local": str(self.mount / "config")},
-                    {"native": "/home/node/.openclaw/workspace", "local": str(self.mount / "workspace")}],
+                "pathMappings": [{"native": "/home/node/.openclaw", "local": str(config_directory)},
+                    {"native": "/home/node/.openclaw/workspace", "local": str(workspace_directory)}],
                 "instanceChat": instance_chat, "agentBindings": bindings}}
 
     def granted_workspace(self, grant):
@@ -95,8 +98,11 @@ class OpenClawPlatformHost:
             raise APIError("RUNTIME_MISMATCH", "Agent workspace is outside the trusted state mount")
         return workspace
 
+    def config_path(self):
+        return self.mount / "config/openclaw.json"
+
     def read_config(self):
-        return config_reader(self.native_version)(read_without_links(self.mount / "config/openclaw.json", 8 * 1024 * 1024))
+        return config_reader(self.native_version)(read_without_links(self.config_path(), 8 * 1024 * 1024))
 
     def verify_native_origin(self):
         if self.origin_domain is not None:
@@ -150,3 +156,19 @@ class OpenClawPlatformHost:
 
     async def disconnect(self, adapter):
         await adapter.gateway.disconnect()
+
+
+class OpenClawPlatformLocal(OpenClawPlatformHost):
+    """Fly layout 3: the config and loopback Gateway are already in this namespace."""
+
+    def config_path(self):
+        return self.mount / ".openclaw/openclaw.json"
+
+    def registration(self, grant=None):
+        state = self.config_path().parent
+        return self._registration(grant, state, state / "workspace")
+
+    def prepare(self, adapter, *, idle):
+        if implementation(adapter.version, "revision_pin") is not None:
+            raise APIError("UNSUPPORTED", "This Fly runtime requires a trusted configuration revision pin")
+        super().prepare(adapter, idle=idle)

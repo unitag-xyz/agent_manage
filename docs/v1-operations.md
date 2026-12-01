@@ -60,7 +60,7 @@ SQLite 的操作与对象映射目前不自动清理，以免破坏幂等与旧 
 1. 新服务重启：accepted/running Operation 变成 unknown；未完成 Run 的 observation 变 unknown。通过原 ID 查询与原生事件/历史确认，不能自动再执行。
 2. 刷新被 kill：下次管理写入或容器启动先读取 manifest，检查 before/after 指纹并恢复受管理文件；成功记 rolled_back。
 3. 发现用户独立修改或旧格式 prepared manifest：RECOVERY_REQUIRED，保留现场/备份，管理员确认后处理。绝不无条件覆盖现有文件。
-4. install.sh 失败：模板已经提交，保留它和副作用信息，使用 agent-install/agents.install 明确重试。文件恢复不代表外部服务被恢复。
+4. install.sh 失败：保留模板和已发生的副作用。旧 CLI 仍支持明确重试；启用了 Host 安装交接的任务，在原 Chat2 安装会话中诊断、修复后按失败回执续装。只有启动失败时不重跑安装。详见 [Host 安装修复](host-agent-installations.md#script-repair-in-chat2)。文件恢复不代表外部服务被恢复。
 5. WSS 掉线或 slow consumer：重新兑换票据/订阅，读取权威历史。没有事件重放保证时不可凭 sequence 拼接一个“保证完整”的历史。
 
 应备份：原生 config、agents、workspace/记忆、credentials，Manager 数据库（含 WAL 的一致快照）和 devices，refresh backups，以及模板发行物。

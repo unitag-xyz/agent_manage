@@ -102,6 +102,7 @@ def build_parser():
     profile_update.add_argument("--clear", choices=("friendlyName", "iconUrl", "description"), action="append", default=[])
 
     create_instance = subparsers.add_parser("create-instance")
+    create_instance.add_argument("--host-install-handoff", action="store_true", help=argparse.SUPPRESS)
     _add_instance_arguments(create_instance)
 
     configure_instance = subparsers.add_parser("configure-instance")
@@ -113,8 +114,14 @@ def build_parser():
     subparsers.add_parser("agents-start")
     install_agent = subparsers.add_parser("agent-install")
     install_agent.add_argument("--agent", required=True)
+    install_agent.add_argument("--if-needed", action="store_true")
+    install_agent.add_argument("--installation-id")
+    recovery = install_agent.add_mutually_exclusive_group()
+    recovery.add_argument("--resume-after", type=int, metavar="FAILED_ATTEMPT")
+    recovery.add_argument("--blocked-after", type=int, metavar="FAILED_ATTEMPT")
 
     add_agent = subparsers.add_parser("add-agent")
+    add_agent.add_argument("--host-install-handoff", action="store_true", help=argparse.SUPPRESS)
     add_agent.add_argument("--template-name", required=True)
     add_agent.add_argument("--agent-name")
     add_agent.add_argument("--workspace-root")
@@ -252,6 +259,10 @@ def _main(argv: Optional[List[str]] = None) -> int:
     sensitive_values: List[str] = []
     try:
         args = parser.parse_args(argv)
+        if args.command in ("create-instance", "add-agent") and (
+            args.host_install_handoff != (os.getenv("UNITAG_HOST_INSTALL_HANDOFF") == "1")
+        ):
+            raise ValueError("Host installation handoff requires a matching broker invocation")
         _reject_container_path_overrides(raw_argv)
         if args.command == "instance-profile":
             from .instance_profile_cli import execute
@@ -273,7 +284,13 @@ def _main(argv: Optional[List[str]] = None) -> int:
             timing.calls["cliSetupMs"] = 1
 
         if args.command == "agent-install":
-            print_json(_success_response(execute(args.agent), client))
+            if args.installation_id and not args.if_needed:
+                raise ValueError("--installation-id requires --if-needed")
+            repair = {key: getattr(args, key) for key in ("resume_after", "blocked_after") if getattr(args, key) is not None}
+            if repair and not args.installation_id:
+                raise ValueError("Recovery requires --if-needed and --installation-id")
+            print_json(_success_response(execute(args.agent, if_needed=True, installation_id=args.installation_id, **repair)
+                                         if args.if_needed else execute(args.agent), client))
             return 0
 
         if args.command in SIMPLE_COMMAND_HANDLERS:

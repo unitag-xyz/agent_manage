@@ -46,25 +46,36 @@ placements, groups by Host, and makes one profile query per Host. Edge
 rechecks the placement and control-plane identity for every requested ID.
 Results are in request order; each item has `instanceIdentify`, `status`
 (`available`, `unset`, `unavailable`, or `noHostPlacement`), and `profile`.
-This API is distinct from the old platform profile API.
+The public `updatedAtUtc` uses the platform UTC DateTime format. The old
+`/profile` route was removed. The same single-instance GET and PUT also
+support Fly and VPS name and icon; their updates do not go to AgentManager.
 
 Refresh synchronously reconciles the current Host snapshot into the platform
 database. It rechecks placement before applying and uses the same revision
 guard as events. The response contains the platform values and `applied`
 (false when that revision or a newer revision is already present).
 
-The first platform read or update initializes each Host profile from the
-existing platform data. The container cannot update its profile before that
-initialization. An initial seed does not emit a profile change and repeating it
-does not overwrite newer Host edits. The legacy Host rename API uses the
-same write path. Fly and VPS retain their previous write paths.
+After schema migration, VPSManagement runs the Host profile backfill from
+`InitializerService.ExecuteAsync` with a 30-second startup budget. It pages
+through platform records and seeds batches by verified active Host placement.
+The initializer records a persistent completion marker after a successful
+pass with at least one available Host profile and no unavailable batches.
+If the pass is incomplete, the next startup can retry. Overlapping retries
+are safe because Host initialization is idempotent.
+The first platform read or update can still initialize a profile that was
+not reached. The container cannot update its profile before initialization.
+An initial seed does not emit a profile change and repeating it does not
+overwrite newer Host edits. All Host profile changes use the same write path.
 
 Subsequent changes persist a pending revision together with the profile,
 coalescing to the latest snapshot during outages. DockerManager submits the
 snapshot through the existing signed Edge event route and acknowledges the
 exact revision only after Edge has durably accepted it. Edge stamps the
 verified Host placement, and VPSManagement checks the current placement and
-applies the update only if it is newer.
+applies the update only if its revision is newer than the stored
+`ProfileRevision`. Placement is not persisted in the platform profile. A
+future cross-Host transfer must preserve the source revision (or initialize a
+new baseline explicitly); do not compare independently started counters.
 
 ## Host setup
 

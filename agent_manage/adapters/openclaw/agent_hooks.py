@@ -127,14 +127,19 @@ def _execute(script, workspace, env, timeout, secrets, cancel=None, identity=Non
 
 
 def run_hook(config_path: Path, agent: str, workspace: Path, hook: str, *, dry_run=False,
-             force=False, timeout=None, cancel=None):
+             force=False, timeout=None, cancel=None, installation_id=None, resume_after=None, blocked_after=None):
     validate_safe_name(agent, "agent_name")
+    if installation_id is not None and (hook != "install" or force or not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", installation_id)):
+        raise ValueError("Invalid installation attempt")
     if hook not in ("install", "start"):
         raise ValueError("Unknown hook")
+    repair = [value for value in (resume_after, blocked_after) if value is not None]
+    if repair and (not installation_id or len(repair) != 1 or type(repair[0]) is not int or repair[0] < 1):
+        raise ValueError("Invalid managed repair reference")
     workspace = workspace.expanduser().resolve()
     script = workspace / f"{hook}.sh"
     info = {"agent_name": agent, "hook": f"{hook}.sh", "workspace": str(workspace)}
-    if not script.exists() and not script.is_symlink():
+    if not installation_id and not script.exists() and not script.is_symlink():
         return {**info, "skipped": True, "reason": "script_missing"}
     if dry_run:
         return {**info, "skipped": True, "reason": "dry_run"}
@@ -142,7 +147,7 @@ def run_hook(config_path: Path, agent: str, workspace: Path, hook: str, *, dry_r
     state_path = config_path.parent / "agent-manage" / "hooks" / f"{agent}.json"
     state = {}
     try:
-        if script.is_symlink() or not script.is_file():
+        if not installation_id and (script.is_symlink() or not script.is_file()):
             raise ValueError("Hook must be a regular file, not a symbolic link")
         owner = config_path.parent.stat()
         for path in (state_path.parent.parent, state_path.parent, state_path, state_path.with_suffix(".lock")):
@@ -166,9 +171,27 @@ def run_hook(config_path: Path, agent: str, workspace: Path, hook: str, *, dry_r
             if state_path.exists():
                 state = json.loads(state_path.read_text())
             same_workspace = state.get("workspace") == str(workspace)
-            digest = hashlib.sha256(script.read_bytes()).hexdigest()
-            if hook == "install" and not force and same_workspace and state.get("install_status") == "complete" and state.get("install_sha256") == digest:
+            same_attempt = installation_id is None or installation_id == state.get("installation_id")
+            retry_start = False
+            if repair:
+                if not (same_workspace and same_attempt and state.get("setup_status") == "repairable"
+                        and state.get("setup_attempt") == repair[0] and state.get("repair_step") in ("install", "start")):
+                    raise ValueError("No matching recoverable hook failure; inspect the current installation")
+                if blocked_after is not None:
+                    state["setup_status"] = "failed"
+                    save_state()
+                    return {**info, "blocked": True, "failed_attempt": blocked_after}
+                retry_start = state["repair_step"] == "start"
+            elif installation_id and same_attempt:
+                if same_workspace and state.get("setup_status") == "complete":
+                    return {**info, "skipped": True, "reason": "already_installed"}
+                raise ValueError("Installation attempt already started; do not repeat its side effects")
+            digest = hashlib.sha256(script.read_bytes()).hexdigest() if hook == "install" and not installation_id else None
+            if hook == "install" and not installation_id and not force and same_workspace and state.get("install_status") == "complete" and state.get("install_sha256") == digest:
                 return {**info, "skipped": True, "reason": "already_installed"}
+            if (hook == "start" and same_workspace and state.get("installation_id")
+                    and state.get("setup_status") in ("running", "repairable", "failed")):
+                return {**info, "skipped": True, "reason": "installation_incomplete"}
             if hook == "start" and ((workspace / "install.sh").exists() or (same_workspace and state.get("install_status"))) and not (same_workspace and state.get("install_status") == "complete"):
                 return {**info, "skipped": True, "reason": "installation_incomplete"}
             config = json.loads(config_path.read_text())
@@ -182,8 +205,55 @@ def run_hook(config_path: Path, agent: str, workspace: Path, hook: str, *, dry_r
                 identity = {"user": account.pw_uid, "group": account.pw_gid, "extra_groups": []}
                 env.update(HOME=account.pw_dir, USER=account.pw_name, LOGNAME=account.pw_name)
             secrets = _secrets(config, env)
+            if installation_id:
+                attempt = resume_after + 1 if repair else 1
+                state.update(workspace=str(workspace), setup_attempt=attempt, setup_status="running",
+                             installation_id=installation_id)
+                state.pop("repair_step", None)
+                state.pop("repair_signature", None)
+                # Consume the previous failure reference under the lock before either script can run.
+                save_state()
+                for step in (("start",) if retry_start else ("install", "start")):
+                    target = workspace / f"{step}.sh"
+                    if step == "start" and not retry_start and not target.exists() and not target.is_symlink():
+                        continue
+                    if target.is_symlink() or not target.is_file():
+                        state["setup_status"] = "failed"
+                        save_state()
+                        raise ValueError(f"{step} hook must be a regular file")
+                    state[f"{step}_status"] = "running"
+                    save_state()
+                    try:
+                        step_digest = hashlib.sha256(target.read_bytes()).hexdigest()
+                        outcome = _execute(target, workspace, env, (timeout or INSTALL_TIMEOUT) if step == "install" else START_TIMEOUT,
+                                           secrets, cancel, identity)
+                    except Exception:
+                        state["setup_status"] = "failed"
+                        save_state()
+                        raise
+                    state[f"{step}_status"] = "failed" if outcome.returncode else "complete"
+                    state[f"{step}_result"] = {"returncode": outcome.returncode, "timed_out": outcome.timed_out,
+                                               "stdout": outcome.stdout, "stderr": outcome.stderr}
+                    if outcome.returncode:
+                        failure = HookError(agent, step, workspace, outcome)
+                        recoverable = 0 < outcome.returncode < 128 and not outcome.timed_out and outcome.returncode != 124
+                        state["setup_status"] = "repairable" if recoverable else "failed"
+                        if recoverable:
+                            state["repair_step"] = step
+                            # Compare observed failures across diagnostic turns without exposing tool logs.
+                            evidence = [step, step_digest, outcome.returncode, (outcome.stderr or outcome.stdout)[-2048:]]
+                            state["repair_signature"] = hashlib.sha256(json.dumps(evidence).encode()).hexdigest()
+                            failure.hook_details["resume_after"] = attempt
+                        save_state()
+                        raise failure
+                    if step == "install":
+                        state["install_sha256"] = step_digest
+                    save_state()
+                state["setup_status"] = "complete"
+                save_state()
+                return {**info, "skipped": False, **state["install_result"]}
             if hook == "install":
-                state.update(workspace=str(workspace), install_status="running")
+                state.update(workspace=str(workspace), install_status="running", installation_id=installation_id)
                 save_state()
             result = _execute(script, workspace, env, timeout or (INSTALL_TIMEOUT if hook == "install" else START_TIMEOUT), secrets, cancel, identity)
             state.update(workspace=str(workspace))

@@ -30,12 +30,12 @@ def shared_listen_path(value, state, pool):
 
 
 class PlatformRuntimePool:
-    def __init__(self, root, audience, profile, *, relay_root=None, binding_guard=None):
+    def __init__(self, root, audience, profile, *, relay_root=None, binding_guard=None, host_factory=None):
         expected = {"instanceIdentify", "bindingId", "mountRoot"}
         if not isinstance(profile, dict) or not expected <= profile.keys():
             raise ValueError("An isolated platform network and mount profile is required")
         self.engine = profile.get("engine", DEFAULT_ENGINE)
-        factory = platform_host_factory(self.engine)
+        factory = host_factory or platform_host_factory(self.engine)
         if profile.keys() - expected - {"engine"} - factory.profile_fields:
             raise ValueError("An isolated platform network and mount profile is required")
         self.instance = profile["instanceIdentify"]

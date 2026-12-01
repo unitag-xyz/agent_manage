@@ -1,0 +1,109 @@
+"""Bounded per-Host scheduler for durable installation dispatch."""
+
+import asyncio
+import logging
+import json
+import re
+
+from aiohttp import ClientSession, ClientTimeout
+
+from .core.errors import APIError
+from .host_installation_session import host_installation_session
+from .installation_website import verify_installation_website, website_baseline
+from .path_io import read_without_links
+
+
+LOG = logging.getLogger(__name__)
+
+
+async def _hook_receipt(pools, row):
+    instance, generation = row["instance_id"], row["generation"]
+    host = pools.select(instance, generation).host
+    receipt = host.config_path().parent / "agent-manage" / "hooks" / (row["native_agent_id"] + ".json")
+    try:
+        data = json.loads(await asyncio.to_thread(read_without_links, receipt, 256 * 1024))
+    except (ValueError, OSError):
+        data = None
+    if not pools.admits(instance, generation):
+        raise APIError("RUNTIME_MISMATCH", "Installation runtime changed while reading hook outcome")
+    return data if isinstance(data, dict) and data.get("installation_id") == row["installation_id"] else {}
+
+
+def _repair_attempt(data):
+    number = data.get("setup_attempt")
+    signature = data.get("repair_signature")
+    if (data.get("setup_status") == "repairable" and type(number) is int and 1 <= number < 2**31
+            and isinstance(signature, str) and re.fullmatch(r"[0-9a-f]{64}", signature)):
+        return number, signature
+    return None
+
+
+async def run_installation_batch(store, pools, http):
+    rows = await asyncio.to_thread(store.dispatchable, 4)
+
+    async def tick(row):
+        instance, installation = row["instance_id"], row["installation_id"]
+        try:
+            async with asyncio.timeout(20):
+                nonce, path, baseline = row["website_nonce"], row["public_path"], row["baseline_sha256"]
+                inputs = row["inputs"].split(",")
+                if not pools.admits(instance, row["generation"]):
+                    return
+                if row["phase"] == "verifying" and (path or "install.sh" in inputs):
+                    if "install.sh" in inputs:
+                        data = await _hook_receipt(pools, row)
+                        if data.get("setup_status") not in ("complete", "failed", "repairable"):
+                            return
+                        if data["setup_status"] == "repairable":
+                            attempt = _repair_attempt(data)
+                            if attempt is not None:
+                                await asyncio.to_thread(store.schedule_repair, instance, installation,
+                                                        row["thread_id"], row["run_id"], *attempt)
+                            return
+                        succeeded = data["setup_status"] == "complete"
+                        if not succeeded or not path:
+                            await asyncio.to_thread(store.confirm_execution, instance, installation, generation=row["generation"],
+                                                    binding=row["agent_binding"], thread=row["thread_id"], run=row["run_id"],
+                                                    succeeded=succeeded)
+                            return
+                    if (nonce and baseline and await verify_installation_website(http, instance, path, nonce, baseline)
+                            and pools.admits(instance, row["generation"])):
+                        await asyncio.to_thread(store.advance, instance, installation, "verifying",
+                                                "installed", website_verified=True, expected_repair=row["repair_after"])
+                    return
+                if path and row["phase"] == "waitingForRuntime" and baseline is None:
+                    if not nonce:
+                        return  # Older development rows cannot be promoted without a fresh proof.
+                    baseline = await website_baseline(http, instance, path, nonce)
+                    if baseline is None:
+                        return
+                    await asyncio.to_thread(store.record_website_baseline, instance, installation, baseline)
+                async with host_installation_session(
+                    pools, store, instance=instance, generation=row["generation"],
+                    native_agent_id=row["native_agent_id"], agent_binding=row["agent_binding"],
+                ) as dispatcher:
+                    async def repair_receipt():
+                        return _repair_attempt(await _hook_receipt(pools, row))
+                    state = await dispatcher.tick(instance, installation, inputs, website_nonce=nonce,
+                                                  repair_receipt=repair_receipt)
+                    # Keep the internal lease alive until any Manager write it just accepted has settled.
+                    if state["phase"] in ("waitingForRuntime", "dispatching"):
+                        await dispatcher.settle_submission()
+        except (APIError, TimeoutError, OSError) as error:
+            LOG.debug("Installation tick postponed: %s", getattr(error, "code", type(error).__name__))
+        finally:
+            await asyncio.to_thread(store.defer_dispatch, instance, installation, row["updated_at_utc"])
+
+    await asyncio.gather(*(tick(row) for row in rows))
+
+
+async def run_host_installations(store, pools):
+    async with ClientSession(timeout=ClientTimeout(total=5), auto_decompress=False, trust_env=False) as http:
+        while True:
+            try:
+                await run_installation_batch(store(), pools, http)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                LOG.warning("Installation scheduler iteration failed: %s", type(error).__name__)
+            await asyncio.sleep(2)

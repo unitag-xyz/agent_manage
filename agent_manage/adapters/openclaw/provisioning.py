@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -821,6 +822,13 @@ class ProvisioningMixin:
                     template_dir=template_dir,
                 ),
             )
+            if os.environ.get("UNITAG_HOST_INSTALL_HANDOFF") == "1" and not self.runner.dry_run:
+                from ...core.agent_installations import installation_inputs
+                children = self._multi_agent_specs_from_template(template_dir=template_dir,
+                    manifest=self._load_template_manifest(template_dir), primary_agent_name=agent_name,
+                    workspace_root=str(workspace.parent), fallback_model=model)
+                if any(installation_inputs(Path(child["template_dir"])) for child in children):
+                    raise ValueError("An additional Agent requiring independent installation is not supported by Host handoff")
             self._install_template_dependencies(steps, template_dir, step_scope)
             created_agent = self._register_template_agent(
                 steps, agent_name, workspace, model=model, agent_exists=agent_exists, step_scope=step_scope)

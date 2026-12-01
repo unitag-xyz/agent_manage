@@ -76,7 +76,7 @@ class NativeGatewayTest(unittest.IsolatedAsyncioTestCase):
             (workspace / "AGENTS.md").write_text("Reply briefly. Do not invoke tools for this fixture.\n")
             config_path.write_text(json.dumps({"gateway": {"mode": "local", "port": port, "bind": "loopback",
                 "auth": {"mode": "token", "token": "isolated-fixture-token"},
-                "controlUi": {"allowedOrigins": [f"http://127.0.0.1:{port}"], "dangerouslyDisableDeviceAuth": True}},
+                "controlUi": {"allowedOrigins": [f"http://127.0.0.1:{port}"]}},
                 "logging": {"file": str(root / "native.log")},
                 "agents": {"defaults": {"workspace": str(workspace), "model": {"primary": "fixture/fixture"},
                                          "models": {"fixture/fixture": {}, "fixture/alternate": {}}},
@@ -98,6 +98,17 @@ class NativeGatewayTest(unittest.IsolatedAsyncioTestCase):
                 pass
             sender = Gateway(gateway.url, config_path, root / "manager/sender.key", ignore_sender_event,
                              expected_version=gateway.expected_version)
+            async def pair_fixture_device(device, scopes, error):
+                details = error.get("details", {})
+                request_id = details.get("requestId")
+                if (error.get("code") != "NOT_PAIRED" or details.get("deviceId") != device["id"]
+                        or not isinstance(request_id, str) or details.get("reason") != "not-paired"
+                        or sorted(details.get("requestedScopes", [])) != sorted(scopes)):
+                    return False
+                approval = await asyncio.create_subprocess_exec(shutil.which("node"),
+                    os.environ["AGENT_MANAGE_TEST_OPENCLAW_BIN"], "devices", "approve", request_id,
+                    env=env, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                return await asyncio.wait_for(approval.wait(), 20) == 0
             try:
                 for _ in range(300):
                     if process.returncode is not None:
@@ -110,7 +121,8 @@ class NativeGatewayTest(unittest.IsolatedAsyncioTestCase):
                     except OSError:
                         await asyncio.sleep(.1)
                 try:
-                    await gateway.connect()
+                    await gateway.connect(enroll=pair_fixture_device)
+                    await sender.connect(enroll=pair_fixture_device)
                 except Exception as error:
                     self.fail(f"Native handshake failed: {getattr(error, 'details', None)}\n" + (root / "gateway.log").read_text()[-6000:])
                 self.assertIsNotNone(gateway.hello)

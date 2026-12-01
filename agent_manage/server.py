@@ -41,7 +41,8 @@ def build_service(config):
     return service
 
 
-def create_app(service, platform_pool=None, platform_release=None):
+def create_app(service, platform_pool=None, platform_release=None, *, platform_only=False,
+               host_installations=False):
     from .platform_runtime import SharedPlatformRuntimePool
     shared = isinstance(platform_pool, SharedPlatformRuntimePool)
     http_slots, media_slots, websocket_slots = asyncio.Semaphore(8), asyncio.Semaphore(4), asyncio.Semaphore(64)
@@ -76,7 +77,7 @@ def create_app(service, platform_pool=None, platform_release=None):
 
     app = web.Application(middlewares=[boundary], client_max_size=MAX_REQUEST)
     app[SERVICE] = service
-    if shared:
+    if shared and not platform_only:
         from functools import lru_cache
         from .core.instance_profiles import InstanceProfileStore
         from .instance_profile_transport import ScopedProfileSockets, add_instance_profile_routes
@@ -100,6 +101,32 @@ def create_app(service, platform_pool=None, platform_release=None):
 
         app.on_startup.append(start_profile_sockets)
         app.on_cleanup.append(stop_profile_sockets)
+
+        if host_installations:
+            from .core.agent_installations import InstallationStore
+            from .host_installation_transport import add_host_installation_routes
+            from .host_installation_worker import run_host_installations
+
+            @lru_cache(maxsize=1)
+            def installation_store():
+                return InstallationStore(profile_store())
+
+            add_host_installation_routes(app, installation_store, platform_pool)
+            installation_task = None
+
+            async def start_installations(app):
+                nonlocal installation_task
+                installation_task = asyncio.create_task(
+                    run_host_installations(installation_store, platform_pool))
+
+            async def stop_installations(app):
+                if installation_task is not None:
+                    installation_task.cancel()
+                    await asyncio.gather(installation_task, return_exceptions=True)
+
+            app.on_startup.append(start_installations)
+            # Release the dispatcher's runtime reference before the pools close.
+            app.on_shutdown.append(stop_installations)
 
     def bearer(request):
         value = request.headers.get("Authorization", "")
@@ -544,18 +571,20 @@ def create_app(service, platform_pool=None, platform_release=None):
             uploads.close()
         await service.close()
 
-    app.router.add_post("/v1/auth/tickets", issue_ticket)
-    app.router.add_post("/v1/agents/resolve", resolve_agent)
-    app.router.add_post("/v1/auth/redeem", redeem)
-    app.router.add_post("/v1/rpc", rpc)
-    app.router.add_get("/v1/ws", websocket)
+    if not platform_only:
+        app.router.add_post("/v1/auth/tickets", issue_ticket)
+        app.router.add_post("/v1/agents/resolve", resolve_agent)
+        app.router.add_post("/v1/auth/redeem", redeem)
+        app.router.add_post("/v1/rpc", rpc)
+        app.router.add_get("/v1/ws", websocket)
+        app.router.add_get("/v1/resources/{identifier}", resource)
     if platform_pool is not None:
         app.router.add_get("/v1/platform/ws", platform_websocket)
-        app.router.add_put("/v1/platform/ws/attachments/{identifier}", platform_attachment)
+        if not platform_only:
+            app.router.add_put("/v1/platform/ws/attachments/{identifier}", platform_attachment)
         app.router.add_post("/v1/platform/readiness", platform_readiness)
         if platform_release is not None:
             app.router.add_post("/v1/platform/release", platform_release_status)
-    app.router.add_get("/v1/resources/{identifier}", resource)
     app.on_startup.append(startup)
     if platform_pool is not None:
         app.on_startup.append(start_reaper)
@@ -565,8 +594,13 @@ def create_app(service, platform_pool=None, platform_release=None):
 
 def main():
     parser = argparse.ArgumentParser(description="Agent Manager v1 service (separate from the legacy CLI)")
-    parser.add_argument("--config", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--config")
+    mode.add_argument("--fly", action="store_true")
     args = parser.parse_args()
+    if args.fly:
+        from .platform_fly import run
+        return run()
     config = json.loads(Path(args.config).read_text())
     service = build_service(config)
     socket_path = service.store.path.with_name("manager.sock")
@@ -590,7 +624,11 @@ def main():
             socket_path = Path(config["platformListenSocket"])
             # Resolve once, so a later update of "current" cannot relabel this process.
             platform_release = {"version": __version__, "sourceRoot": str(Path(__file__).resolve().parents[1])}
-    web.run_app(create_app(service, platform_pool, platform_release), path=str(socket_path), access_log=None)
+    host_installations = config.get("hostInstallations", False)
+    if type(host_installations) is not bool or host_installations and "platformSharedHost" not in config:
+        raise ValueError("hostInstallations requires a boolean and shared Host mode")
+    web.run_app(create_app(service, platform_pool, platform_release, host_installations=host_installations),
+                path=str(socket_path), access_log=None)
 
 
 if __name__ == "__main__":

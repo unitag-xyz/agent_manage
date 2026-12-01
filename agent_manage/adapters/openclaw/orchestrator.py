@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 from contextlib import ExitStack
 from pathlib import Path
@@ -16,6 +17,7 @@ from .gateway_management import GatewayManagementMixin
 from .manager_core import ManagerCore
 from .model_management import ModelManagementMixin
 from ...models import AddAgentRequest, AddAgentsRequest, CreateInstanceRequest
+from ...core.agent_installations import installation_inputs, normalize_public_path
 from ...template_download import replace_template_archive
 from .provisioning import ProvisioningMixin
 from ...settings import normalize_image_quality, normalize_public_base_url, normalize_shop
@@ -24,6 +26,13 @@ from .refresh_management import RefreshManagementMixin
 from .codex_management import CodexManagementMixin
 from .segment_management import SegmentManagementMixin
 from .compat import install_boundaries
+
+
+def _sha256_stream(stream):
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(65536), b""):
+        digest.update(chunk)
+    return digest.digest()
 
 
 @install_boundaries
@@ -180,18 +189,42 @@ class InstanceManagerV2(
                 self._run_timed_rollback_step(
                     steps, lambda item=item: self._safe_delete_agent(str(item["agent_name"])))
 
-    def _configure_instance_workspace(self, steps, agent_names, workspaces, *, quality: str, base_url: str | None) -> None:
+    def _configure_instance_workspace(self, steps, agent_names, workspaces, *, quality: str, base_url: str | None, package_dirs=None):
         self._run_timed_step(steps, "config.configure_tools",
                              lambda: self._configure_config_tools(agent_names))
         self._run_timed_step(steps, "workspace.configure_image_generation",
                              lambda: self._configure_workspace_defaults(workspaces, quality=quality, base_url=base_url))
         if not getattr(self, "_defer_agent_hooks", False):
-            self._install_agent_hooks(steps, agent_names, workspaces)
+            return self._install_agent_hooks(steps, agent_names, workspaces, package_dirs=package_dirs)
+        return []
 
-    def _install_agent_hooks(self, steps, agent_names, workspaces):
+    def _install_agent_hooks(self, steps, agent_names, workspaces, *, package_dirs=None):
         # Docker build has no buyer credentials. Configure/activate runs hooks later.
         if os.environ.get("UNITAG_AGENT_HOOKS_DEFER") == "1":
             return []
+        if package_dirs is not None and os.environ.get("UNITAG_HOST_INSTALL_HANDOFF") == "1":
+            pending = []
+            for name, package, workspace in zip(agent_names, package_dirs, workspaces, strict=True):
+                inputs = installation_inputs(package)
+                if installation_inputs(workspace) != inputs:
+                    raise ValueError("Installed workspace does not match package installation inputs")
+                for filename in inputs:
+                    with (package / filename).open("rb") as source, (workspace / filename).open("rb") as target:
+                        if _sha256_stream(source) != _sha256_stream(target):
+                            raise ValueError("Installed workspace installation file differs from package")
+                if inputs:
+                    item = {"agent_name": name, "inputs": list(inputs), "state": "awaitingHost"}
+                    manifest = self._load_template_manifest(package)
+                    path = manifest.get("publicPath")
+                    if path is None and manifest.get("hasWebsite") is True:
+                        identify = manifest.get("id")
+                        if not isinstance(identify, str) or "/" in identify:
+                            raise ValueError("A website template without publicPath needs a path-safe id")
+                        path = f"/{identify}/"
+                    if path is not None:
+                        item["publicPath"] = normalize_public_path(path)
+                    pending.append(item)
+            return pending
         results = []
         for name, workspace in zip(agent_names, workspaces):
             if not (workspace / "install.sh").exists() and not (workspace / "install.sh").is_symlink():
@@ -205,12 +238,13 @@ class InstanceManagerV2(
     def start_agent_services(self):
         return start_agents(self.config_path, dry_run=self.runner.dry_run)
 
-    def install_agent_service(self, agent_name):
+    def install_agent_service(self, agent_name, *, if_needed=False, installation_id=None, resume_after=None, blocked_after=None):
         config = self._load_config()
         for agent in self._extract_agent_list(config):
             if agent.get("id") == agent_name and agent.get("workspace"):
                 return run_hook(self.config_path, agent_name, Path(agent["workspace"]), "install",
-                                dry_run=self.runner.dry_run, force=True)
+                                dry_run=self.runner.dry_run, force=not if_needed, installation_id=installation_id,
+                                resume_after=resume_after, blocked_after=blocked_after)
         raise FileNotFoundError(f"Agent not found: {agent_name}")
 
 
@@ -363,14 +397,16 @@ class InstanceManagerV2(
                     lambda: self._configure_gateway_auth(gateway_token),
                 )
 
-            self._configure_instance_workspace(
+            pending_hooks = self._configure_instance_workspace(
                 steps, [agent_name, *[str(item["agent_name"]) for item in additional_agents]],
                 [workspace, *[Path(str(item["workspace"])) for item in additional_agents]],
-                quality=image_quality, base_url=public_base_url)
+                quality=image_quality, base_url=public_base_url,
+                package_dirs=[template_dir, *[Path(str(spec["template_dir"])) for spec in additional_specs]])
 
             return {
                 "ok": True,
                 "mode": "reconciled" if reconcile_existing else "created",
+                **({"installationHandoff": pending_hooks} if os.environ.get("UNITAG_HOST_INSTALL_HANDOFF") == "1" else {}),
                 "template_name": request.template_name,
                 "agent_name": agent_name,
                 "additional_agents": additional_agents,
@@ -783,7 +819,8 @@ class InstanceManagerV2(
 
                 hook_results = self._install_agent_hooks(
                     steps, [item["agent_name"] for item in agent_results],
-                    [Path(item["workspace"]) for item in agent_results])
+                    [Path(item["workspace"]) for item in agent_results],
+                    package_dirs=[Path(item["template_dir"]) for item in agent_results])
 
                 return {
                     "ok": True,
@@ -792,6 +829,7 @@ class InstanceManagerV2(
                     "skipped_count": skipped_count,
                     "restart_required": self._instance_restart_required(config_snapshot, legacy_required=added_count > 0),
                     "post_batch_actions": hook_results,
+                    **({"installationHandoff": hook_results} if os.environ.get("UNITAG_HOST_INSTALL_HANDOFF") == "1" else {}),
                     "base_url": public_base_url,
                     "tools_config": tools_result,
                     "workspace_defaults": workspace_defaults,

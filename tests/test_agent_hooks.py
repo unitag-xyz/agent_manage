@@ -50,6 +50,125 @@ class AgentHooksTest(unittest.TestCase):
         self.assertEqual((self.workspace / 'count').read_text(), 'run\nrun\n')
         self.assertEqual(self.state.stat().st_mode & 0o777, 0o600)
 
+    def test_managed_handoff_leaves_install_for_chat_and_preserves_start_gate(self):
+        from zipfile import ZipFile
+        from test_create_instance_v2 import FakeRunner
+        manager = InstanceManagerV2(FakeRunner(), config_path=str(self.config), template_root=str(self.root))
+        archive = self.root / 'demo.zip'
+        with ZipFile(archive, 'w') as package:
+            package.writestr('install.md', 'Run the installation hook.')
+            package.writestr('install.sh', 'echo installed >> count')
+            package.writestr('start.sh', 'echo started >> started')
+        template = self.root / 'extracted'
+        manager._inspect_template_archive(archive)
+        manager._prepare_template_dir(archive, template)
+        manager._populate_workspace(template, self.workspace)
+        with patch.dict(os.environ, {'UNITAG_HOST_INSTALL_HANDOFF': '1', 'UNITAG_AGENT_HOOKS_DEFER': '0'}):
+            receipt = manager._install_agent_hooks([], ['demo'], [self.workspace], package_dirs=[template])
+        self.assertEqual(receipt, [{'agent_name': 'demo', 'inputs': ['install.md', 'install.sh'], 'state': 'awaitingHost'}])
+        self.assertFalse((self.workspace / 'count').exists())
+        self.assertEqual(run_hook(self.config, 'demo', self.workspace, 'start')['reason'], 'installation_incomplete')
+        for _ in range(2):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main(['--config-path', str(self.config), 'agent-install', '--agent', 'demo',
+                                       '--if-needed', '--installation-id', 'attempt-1']), 0)
+        self.assertEqual((self.workspace / 'count').read_text(), 'installed\n')
+        self.assertEqual(json.loads(self.state.read_text())["installation_id"], "attempt-1")
+        self.assertEqual((self.workspace / 'started').read_text(), 'started\n')
+        self.assertEqual(json.loads(self.state.read_text())["setup_status"], "complete")
+        self.script('install', 'echo changed')
+        with patch.dict(os.environ, {'UNITAG_HOST_INSTALL_HANDOFF': '1', 'UNITAG_AGENT_HOOKS_DEFER': '0'}):
+            with self.assertRaises(ValueError):
+                manager._install_agent_hooks([], ['demo'], [self.workspace], package_dirs=[template])
+
+    def test_managed_start_failure_never_repeats_install_or_start(self):
+        self.script('install', 'echo install >> calls')
+        self.script('start', 'echo start >> calls; exit 1')
+        for _ in range(2):
+            with self.assertRaises(HookError):
+                run_hook(self.config, 'demo', self.workspace, 'install', installation_id='attempt-1')
+        self.assertEqual((self.workspace / 'calls').read_text(), 'install\nstart\n')
+        self.assertEqual(json.loads(self.state.read_text())['setup_status'], 'repairable')
+        self.assertEqual(run_hook(self.config, 'demo', self.workspace, 'start')['reason'], 'installation_incomplete')
+        self.script('start', 'echo fixed >> calls')
+        run_hook(self.config, 'demo', self.workspace, 'install', installation_id='attempt-1', resume_after=1)
+        self.assertEqual((self.workspace / 'calls').read_text(), 'install\nstart\nfixed\n')
+        self.assertEqual(json.loads(self.state.read_text())['setup_status'], 'complete')
+
+    def test_scoped_repair_after_diagnosis_and_stale_or_duplicate_receipt(self):
+        self.script('install', 'test -f checkpoint || echo once >> calls; touch checkpoint; test -f dependency')
+        def execute(id='order-1', **kwargs):
+            return run_hook(self.config, 'demo', self.workspace, 'install', installation_id=id, **kwargs)
+        with self.assertRaises(HookError) as first:
+            execute()
+        self.assertEqual(first.exception.hook_details['resume_after'], 1)
+        for params in ({}, {'id': 'other', 'resume_after': 1}, {'resume_after': 2}):
+            with self.assertRaises((HookError, ValueError)):
+                execute(**params)
+        with self.assertRaises(HookError) as second:
+            execute(resume_after=1)
+        self.assertEqual(second.exception.hook_details['resume_after'], 2)
+        with self.assertRaises(HookError):
+            execute(resume_after=1)
+        (self.workspace / 'dependency').touch()
+        execute(resume_after=2)
+        execute()
+        self.assertEqual((self.workspace / 'calls').read_text(), 'once\n')
+        self.assertEqual(json.loads(self.state.read_text())['setup_status'], 'complete')
+
+    def test_agent_can_report_a_blocker_without_replaying_the_script(self):
+        self.script('install', 'echo run >> calls; exit 7')
+        def cli(*args):
+            with redirect_stdout(io.StringIO()):
+                return main(['--config-path', str(self.config), 'agent-install', '--agent', 'demo',
+                             '--if-needed', '--installation-id', 'order-1', *args])
+        self.assertNotEqual(cli(), 0)
+        self.assertEqual(cli('--blocked-after', '1'), 0)
+        self.assertNotEqual(cli('--resume-after', '1'), 0)
+        self.assertEqual((self.workspace / 'calls').read_text(), 'run\n')
+        self.assertEqual(json.loads(self.state.read_text())['setup_status'], 'failed')
+
+    def test_nested_installation_rejected_before_dependencies_or_agent_registration(self):
+        from zipfile import ZipFile
+        from test_create_instance_v2 import FakeRunner
+        manager = InstanceManagerV2(FakeRunner(), config_path=str(self.config), template_root=str(self.root))
+        archive = self.root / 'bundle.zip'
+        with ZipFile(archive, 'w') as package:
+            package.writestr('template.yaml', 'id: bundle\ncopyMode: multi_agent_template\n')
+            package.writestr('agents/helper/install.md', 'install the helper')
+        with patch.dict(os.environ, {'UNITAG_HOST_INSTALL_HANDOFF': '1'}), \
+                patch.object(manager, '_install_template_dependencies') as dependencies, \
+                patch.object(manager, '_register_template_agent') as register:
+            with self.assertRaisesRegex(RuntimeError, 'independent installation'):
+                manager._provision_agent_from_template(steps=[], template_name='bundle', agent_name='demo',
+                    archive_path=archive, template_dir=self.root / 'bundle', workspace=self.workspace, model=None,
+                    rollback_on_fail=True, step_scope=None)
+            dependencies.assert_not_called()
+            register.assert_not_called()
+
+    def test_managed_website_path_is_explicit_or_defaults_to_template_identify(self):
+        manager = InstanceManagerV2(LocalRunner(), config_path=str(self.config), template_root=str(self.root))
+        self.script('install', 'exit 1')
+        template = self.root / 'package'
+        template.mkdir()
+        (template / 'install.sh').write_bytes((self.workspace / 'install.sh').read_bytes())
+        manifest = template / 'template.yaml'
+        with patch.dict(os.environ, {'UNITAG_HOST_INSTALL_HANDOFF': '1', 'UNITAG_AGENT_HOOKS_DEFER': '0'}):
+            for fields, expected in (
+                ('', None),
+                ('hasWebsite: false\n', None),
+                ('hasWebsite: true\n', '/ziwei-doushu-agent/'),
+                ('hasWebsite: true\npublicPath: /custom\n', '/custom/'),
+                ('publicPath: /custom\n', '/custom/'),
+            ):
+                with self.subTest(fields=fields):
+                    manifest.write_text('id: ziwei-doushu-agent\n' + fields)
+                    receipt = manager._install_agent_hooks([], ['native-name'], [self.workspace], package_dirs=[template])[0]
+                    self.assertEqual(receipt.get('publicPath'), expected)
+            manifest.write_text('id: nested/name\nhasWebsite: true\n')
+            with self.assertRaises(ValueError):
+                manager._install_agent_hooks([], ['native-name'], [self.workspace], package_dirs=[template])
+
     def test_failure_is_returned_redacted_and_retry_is_possible(self):
         self.script('install', 'echo model-secret-test; echo "password=generated-secret" >&2; exit 9')
         with self.assertRaises(HookError) as caught:
