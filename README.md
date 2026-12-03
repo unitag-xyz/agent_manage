@@ -408,6 +408,7 @@ Server API 需要允许并转发上述三个命令；本仓库不包含网页或
 - provider ID 为 `openai` 时固定使用 OpenClaw 的 `openai-responses` API 适配器；其他 OpenAI-compatible provider 保留模型目录声明的 API 类型，默认回退仍为 `openai-completions`
 - 初始化会向各 agent workspace 的 `AGENTS.md` 写入精简的受管运行规则，包括命令安全、IPv4 公网附件、`nginx-delivery` 交付要求和图片默认质量；`image_generate` 默认使用 `quality: "low"`，可通过 `--image-quality low|medium|high|auto` 调整
 - `create-instance` 可选传入 `--base-url https://server-001.web.dolaio.cn/`；传入后，受管运行规则会优先声明当前主机的公网文件根地址，并要求 `MEDIA:` 将公共目录下的文件映射为该域名下的公网 URL；容器模式使用 `/home/node/.openclaw/workspace/public/`，VPS 模式使用 `/var/www/html/`
+- 标准 Nginx 容器的 `create-instance` 和 `configure-instance` 在公共根目录缺少 `index.html` 时初始化作品集首页。首页从同域 `GET /api/instance-publicinfo` 读取名称、头像、简介和公开站点地址，接口不可用时保留默认页面。模板资源和卡片参考页放在 `_homepage/`，已有首页和文件会保留。初始化结果见 `steps` 中的 `workspace.initialize_homepage`。
 - 内置公共 Skill 会同步到 `~/.openclaw/skills/`；当前包含 `nginx-delivery`，用于将明确公开的交付文件、网页和静态资源部署到 nginx、更新索引并返回经过 IPv4 验证的公网 URL
 - 模型 `input` 只会写入 npm stable OpenClaw `2026.7.1-2` 支持的 `text`、`image`；`video`、`audio` 和未知值会被过滤，如果过滤后为空或原值格式错误，则回退为 `["text"]`
 - `agents.defaults.models` 会按当前拉取到的模型重建

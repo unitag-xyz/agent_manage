@@ -15,7 +15,11 @@ server = ["aiohttp>=3.13,<4", "cryptography>=46,<47", "json5>=0.12,<1"]
 version = {attr = "agent_manage.__version__"}
 
 [tool.setuptools.package-data]
-agent_manage = ["common_skills/*/SKILL.md", "common_skills/*/agents/*.yaml"]
+agent_manage = [
+    "common_skills/*/SKILL.md", "common_skills/*/agents/*.yaml",
+    "homepage_template/*.html", "homepage_template/*.js", "homepage_template/*.css",
+    "homepage_template/assets/*", "homepage_template/examples/*.html",
+]
 "agent_manage.adapters.openclaw.v2026_7" = ["*.mjs"]
 
 [project.scripts]

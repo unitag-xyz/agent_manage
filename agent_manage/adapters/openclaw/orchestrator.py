@@ -16,6 +16,7 @@ from .channel_management import ChannelManagementMixin
 from .deletion import AgentDeletionMixin
 from .activation import FlyActivationMixin
 from .gateway_management import GatewayManagementMixin
+from .homepage import initialize_homepage
 from .manager_core import ManagerCore
 from .model_management import ModelManagementMixin
 from ...models import AddAgentRequest, AddAgentsRequest, CreateInstanceRequest, RefreshAgentRequest
@@ -257,9 +258,15 @@ class InstanceManagerV2(
                              lambda: self._configure_config_tools(agent_names))
         self._run_timed_step(steps, "workspace.configure_image_generation",
                              lambda: self._configure_workspace_defaults(workspaces, quality=quality, base_url=base_url))
-        if not getattr(self, "_defer_agent_hooks", False):
-            return self._install_agent_hooks(steps, agent_names, workspaces, package_dirs=package_dirs)
-        return []
+        if getattr(self, "_defer_agent_hooks", False):
+            return []
+        pending = self._install_agent_hooks(steps, agent_names, workspaces, package_dirs=package_dirs)
+        if (self.container_runtime and self.config_path == Path(self.CONTAINER_OPENCLAW_ROOT) / "openclaw.json"
+                and os.environ.get("UNITAG_AGENT_HOOKS_DEFER") != "1"
+                and os.environ.get("UNITAG_AGENT_MANAGER_ACTIVATION_MODE") != "fly"):
+            self._run_timed_step(steps, "workspace.initialize_homepage", lambda: initialize_homepage(
+                Path(self.CONTAINER_PUBLIC_DELIVERY_ROOT), base_url, dry_run=self.runner.dry_run))
+        return pending
 
     def _install_agent_hooks(self, steps, agent_names, workspaces, *, package_dirs=None):
         # Docker build has no buyer credentials. Configure/activate runs hooks later.

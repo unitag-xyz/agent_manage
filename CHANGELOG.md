@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Seed a default public portfolio homepage when creating or configuring a managed Nginx container. It reads the site's public instance profile and preserves an existing homepage. The nginx-delivery Skill references the bundled card demo for future updates.
+
 ## 1.0.020 - 2026-12-03
 
 - Add an explicit, ZIP-pinned reinstall mode for an existing OpenClaw Agent.

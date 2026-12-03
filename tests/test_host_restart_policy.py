@@ -86,6 +86,7 @@ class HostRestartContractTest(unittest.TestCase):
         self.assertGreater(result["added_count"], 0)
         self.assertFalse(result["restart_required"])
         self.assertFalse(_success_response(result, self.manager)["restartRequired"])
+
         config = json.loads(self.path.read_text())
         config["gateway"]["reload"] = {"mode": "off"}
         config["tools"]["web"]["fetch"]["useTrustedEnvProxy"] = False
@@ -101,6 +102,23 @@ class HostRestartContractTest(unittest.TestCase):
         self.assertEqual(result["added_count"], 0)
         self.assertFalse(result["restart_required"])
         self.assertFalse(_success_response(result, self.manager)["restartRequired"])
+
+    def test_managed_create_and_prebuilt_configure_initialize_homepage_once(self):
+        root = self.root.resolve()
+        public = root / "workspace" / "public"
+        with zipfile.ZipFile(self.templates / "trial.zip", "w") as archive:
+            archive.writestr("SOUL.md", "fixture")
+        self.request.template_name = "trial"
+        self.request.base_url = "https://fixture.dola.site/"
+        self.manager.config_path = self.path.resolve()
+        with patch.multiple(self.manager, CONTAINER_OPENCLAW_ROOT=str(root),
+                            CONTAINER_PUBLIC_DELIVERY_ROOT=str(public)):
+            created = self.manager.create_instance(self.request)
+            self.assertTrue((public / "index.html").is_file())
+            configured = self.configure()
+        for result, status in ((created, "installed"), (configured, "skipped")):
+            homepage, = [step["result"] for step in result["steps"] if step["step"] == "workspace.initialize_homepage"]
+            self.assertEqual(homepage["status"], status)
 
 
 class StaticReloadDecisionTest(unittest.TestCase):

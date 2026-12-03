@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b0b0c">
+  <title>首页卡片结构示例 · Demo</title>
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="description" content="浏览本站的公开作品：互动工具、内容页面与设计项目。">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="我的站点 · 公开作品集">
+  <meta property="og:description" content="网站、工具与创作，在此汇集。">
+  <meta property="og:image" content="./assets/share.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="公开作品集分享海报">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="我的站点 · 公开作品集">
+  <meta name="twitter:description" content="网站、工具与创作，在此汇集。">
+  <meta name="twitter:image" content="./assets/share.jpg">
+  <link rel="icon" href="./assets/avatar.svg" type="image/svg+xml">
+  <style>
+    html[data-page-loading] { background: #0b0b0c; }
+    html[data-page-loading] body { visibility: hidden; }
+  </style>
+  <script>
+    // Hide the initial placeholders before first paint; keep no-JS access intact.
+    document.documentElement.setAttribute('data-page-loading', '');
+    window.revealHomepage = () => {
+      document.documentElement.removeAttribute('data-page-loading');
+      clearTimeout(window.homepageLoadingTimeout);
+    };
+    // A missing/failed script must never leave the homepage hidden forever.
+    window.homepageLoadingTimeout = setTimeout(window.revealHomepage, 14000);
+  </script>
+  <link rel="stylesheet" href="./style.css?v=2">
+  <script src="./config.js" defer></script>
+  <script src="./profile.js?v=2" defer></script>
+  <script src="./site.js?v=2" defer></script>
+  <script src="./cover.js" defer></script>
+</head>
+<body id="top">
+  <a class="skip" href="#projects">跳至作品</a>
+  <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+    <symbol id="link" viewBox="0 0 20 20" fill="none" stroke-width="1">
+      <path d="M15.5 10.6667V14.6667C15.5 15.0203 15.3455 15.3594 15.0704 15.6095C14.7954 15.8595 14.4223 16 14.0333 16H5.96667C5.57768 16 5.20463 15.8595 4.92958 15.6095C4.65452 15.3594 4.5 15.0203 4.5 14.6667V7.33333C4.5 6.97971 4.65452 6.64057 4.92958 6.39052C5.20463 6.14048 5.57768 6 5.96667 6H10.3667" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M12.5 4H16.5V8" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M9.5 11L16.5 4" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="search-icon" viewBox="0 0 24 24"><circle cx="10.7" cy="10.7" r="5.7"/><path d="m15 15 4 4"/></symbol>
+  </svg>
+  <header class="shop-hero" aria-labelledby="profile-title">
+    <div class="shop-cover" aria-hidden="true">
+      <canvas class="shop-cover-canvas"></canvas>
+    </div>
+    <div class="shell">
+      <div class="machine-profile" data-instance="" aria-busy="true">
+        <div class="profile-avatar">
+          <span class="avatar-fallback" aria-hidden="true" hidden><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/></svg></span>
+          <img class="machine-avatar" src="./assets/avatar.svg" width="112" height="112" alt="">
+        </div>
+        <h1 id="profile-title">我的站点</h1>
+        <p class="machine-id">当前站点</p>
+        <p class="machine-description">网站、工具与创作，从这里开始探索。</p>
+        <p class="profile-status" role="status" hidden>公开信息暂时无法更新。<button type="button" id="retry-profile">重试</button></p>
+        <noscript><p class="profile-status">启用 JavaScript 可实时更新实例公开信息。</p></noscript>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section id="projects" aria-labelledby="projects-title">
+      <header class="section-head">
+        <div><h2 id="projects-title">公开作品</h2><p>打开任意卡片，访问原站。</p></div>
+
+      </header>
+      <div class="project-toolbar">
+      <nav class="category-nav" aria-label="作品分类">
+        <a href="#interactive">互动与工具</a>
+        <a href="#local">内容与专题</a>
+        <a href="#agents">设计与创作</a>
+        <a href="#more">更多</a>
+      </nav>
+        <form id="project-search" role="search" hidden>
+          <label class="visually-hidden" for="query">搜索作品</label>
+          <svg aria-hidden="true"><use href="#search-icon"/></svg>
+          <input id="query" type="search" placeholder="搜索作品" autocomplete="off">
+        </form>
+      </div>
+      <p id="search-status" class="visually-hidden" role="status"></p>
+      <p id="empty" class="empty" hidden>没找到匹配的作品。<button id="clear-search" type="button">清空搜索</button></p>
+
+      <section class="category" id="interactive" aria-labelledby="interactive-title">
+        <h3 id="interactive-title">互动与工具</h3>
+        <div class="cards">
+          <article class="card featured" data-project>
+            <a class="card-link" href="./examples/project.html">
+              <img class="poster" src="./assets/project.svg" fetchpriority="high" width="1200" height="630" alt="">
+              <div class="card-body">
+                <p class="type">精选 · 互动工具</p><h4>示例互动项目</h4>
+                <p class="description">展示一个重点项目的用途、特色与访问入口。</p>
+                <span class="visit">访问网站 <svg aria-hidden="true"><use href="#link"/></svg></span>
+              </div>
+            </a>
+          </article>
+          <article class="card" data-project>
+            <a class="card-link" href="./examples/project.html">
+              <img class="poster" src="./assets/project.svg" width="920" height="483" loading="lazy" decoding="async" alt="">
+              <div class="card-body"><p class="type">互动工具</p><h4>示例地图</h4><p class="description">在这里填写地图或可视化项目的介绍。</p><span class="visit">访问网站 <svg aria-hidden="true"><use href="#link"/></svg></span></div>
+            </a>
+          </article>
+          <article class="card" data-project>
+            <a class="card-link" href="./examples/project.html">
+              <img class="poster" src="./assets/project.svg" width="920" height="483" loading="lazy" decoding="async" alt="">
+              <div class="card-body"><p class="type">实用工具</p><h4>示例查询工具</h4><p class="description">在这里填写查询、筛选与记录功能的介绍。</p><span class="visit">访问网站 <svg aria-hidden="true"><use href="#link"/></svg></span></div>
+            </a>
+          </article>
+          <article class="card" data-project>
+            <a class="card-link" href="./examples/project.html">
+              <img class="poster" src="./assets/project.svg" width="920" height="639" loading="lazy" decoding="async" alt="">
+              <div class="card-body"><p class="type">计算工具</p><h4>示例计算器</h4><p class="description">在这里填写计算工具的用途与使用场景。</p><span class="visit">访问网站 <svg aria-hidden="true"><use href="#link"/></svg></span></div>
+            </a>
+          </article>
+          <article class="card" data-project>
+            <a class="card-link" href="./examples/project.html">
+              <img class="poster" src="./assets/project.svg" width="920" height="518" loading="lazy" decoding="async" alt="">
+              <div class="card-body"><p class="type">交互演示</p><h4>示例交互场景</h4><p class="description">在这里填写交互演示的介绍。</p><span class="visit">访问网站 <svg aria-hidden="true"><use href="#link"/></svg></span></div>
+            </a>
+          </article>
+        </div>
+      </section>
+
+      <section class="category" id="local" aria-labelledby="local-title">
+        <h3 id="local-title">内容与专题</h3>
+        <div class="cards">
+          <article class="card" data-project>
+            <a class="card-link" href="./examples/project.html">
+              <img class="poster" src="./assets/project.svg" width="920" height="614" loading="lazy" decoding="async" alt="">
+              <div class="card-body"><p class="type">内容页面</p><h4>示例内容一</h4><p class="description">用简短文字说明这份内容适合谁阅读。</p><span class="visit">访问网站 <svg aria-hidden="true"><use href="#link"/></svg></span></div>
+            </a>
+          </article>
+          <article class="card" data-project>
+            <a class="card-link" href="./examples/project.html">
+              <img class="poster" src="./assets/project.svg" width="553" height="466" loading="lazy" decoding="async" alt="">
+              <div class="card-body"><p class="type">内容页面</p><h4>示例内容二</h4><p class="description">用简短文字说明这份内容能提供什么帮助。</p><span class="visit">访问网站 <svg aria-hidden="true"><use href="#link"/></svg></span></div>
+            </a>
+          </article>
+          <article class="card" data-project>
+            <a class="card-link" href="./examples/project.html">
+              <img class="poster" src="./assets/project.svg" width="920" height="518" loading="lazy" decoding="async" alt="">
+              <div class="card-body"><p class="type">内容页面</p><h4>示例内容三</h4><p class="description">在这里填写你的内容介绍。</p><span class="visit">访问网站 <svg aria-hidden="true"><use href="#link"/></svg></span></div>
+            </a>
+          </article>
+          <article class="card" data-project>
+            <a class="card-link" href="./examples/project.html">
+              <img class="poster" src="./assets/project.svg" width="1200" height="630" loading="lazy" decoding="async" alt="">
+              <div class="card-body"><p class="type">内容页面</p><h4>示例内容四</h4><p class="description">在这里填写你的内容介绍。</p><span class="visit">访问网站 <svg aria-hidden="true"><use href="#link"/></svg></span></div>
+            </a>
+          </article>
+          <article class="card" data-project>
+            <a class="card-link" href="./examples/project.html">
+              <img class="poster" src="./assets/project.svg" width="1200" height="630" loading="lazy" decoding="async" alt="">
+              <div class="card-body"><p class="type">内容页面</p><h4>示例内容五</h4><p class="description">在这里填写你的内容介绍。</p><span class="visit">访问网站 <svg aria-hidden="true"><use href="#link"/></svg></span></div>
+            </a>
+          </article>
+          <article class="card" data-project>
+            <a class="card-link" href="./examples/project.html">
+              <img class="poster" src="./assets/project.svg" width="920" height="518" loading="lazy" decoding="async" alt="">
+              <div class="card-body"><p class="type">内容页面</p><h4>示例内容六</h4><p class="description">在这里填写你的内容介绍。</p><span class="visit">访问网站 <svg aria-hidden="true"><use href="#link"/></svg></span></div>
+            </a>
+          </article>
+        </div>
+      </section>
+
+      <section class="category" id="agents" aria-labelledby="agents-title">
+        <h3 id="agents-title">设计与创作</h3>
+        <div class="cards">
+          <article class="card" data-project>
+            <a class="card-link" href="./examples/project.html">
+              <img class="poster" src="./assets/project.svg" width="920" height="575" loading="lazy" decoding="async" alt="">
+              <div class="card-body"><p class="type">设计项目</p><h4>示例设计一</h4><p class="description">在这里填写设计项目的定位与特点。</p><span class="visit">访问网站 <svg aria-hidden="true"><use href="#link"/></svg></span></div>
+            </a>
+          </article>
+          <article class="card" data-project>
+            <a class="card-link" href="./examples/project.html">
+              <img class="poster" src="./assets/project.svg" width="920" height="575" loading="lazy" decoding="async" alt="">
+              <div class="card-body"><p class="type">设计项目</p><h4>示例设计二</h4><p class="description">在这里填写设计项目的定位与特点。</p><span class="visit">访问网站 <svg aria-hidden="true"><use href="#link"/></svg></span></div>
+            </a>
+          </article>
+          <article class="card" data-project>
+            <a class="card-link" href="./examples/project.html">
+              <img class="poster" src="./assets/project.svg" width="920" height="575" loading="lazy" decoding="async" alt="">
+              <div class="card-body"><p class="type">设计项目</p><h4>示例设计三</h4><p class="description">在这里填写设计项目的定位与特点。</p><span class="visit">访问网站 <svg aria-hidden="true"><use href="#link"/></svg></span></div>
+            </a>
+          </article>
+          <article class="card" data-project>
+            <a class="card-link" href="./examples/project.html">
+              <img class="poster" src="./assets/project.svg" width="920" height="575" loading="lazy" decoding="async" alt="">
+              <div class="card-body"><p class="type">设计项目</p><h4>示例设计四</h4><p class="description">在这里填写设计项目的定位与特点。</p><span class="visit">访问网站 <svg aria-hidden="true"><use href="#link"/></svg></span></div>
+            </a>
+          </article>
+          <article class="card" data-project>
+            <a class="card-link" href="./examples/project.html">
+              <img class="poster" src="./assets/project.svg" width="1200" height="630" loading="lazy" decoding="async" alt="">
+              <div class="card-body"><p class="type">设计项目</p><h4>示例设计五</h4><p class="description">在这里填写设计项目的定位与特点。</p><span class="visit">访问网站 <svg aria-hidden="true"><use href="#link"/></svg></span></div>
+            </a>
+          </article>
+        </div>
+      </section>
+    </section>
+
+    <section class="category" id="more" aria-labelledby="more-title">
+      <h3 id="more-title">更多工具与页面</h3>
+      <ul class="link-list">
+        <li><a href="./examples/project.html"><span>示例更多工具与页面 1</span><small>替换为你自己的标题、说明和链接</small></a></li>
+        <li><a href="./examples/project.html"><span>示例更多工具与页面 2</span><small>替换为你自己的标题、说明和链接</small></a></li>
+        <li><a href="./examples/project.html"><span>示例更多工具与页面 3</span><small>替换为你自己的标题、说明和链接</small></a></li>
+      </ul>
+    </section>
+
+    <section class="category" id="images" aria-labelledby="images-title">
+      <h3 id="images-title">图片作品</h3>
+      <ul class="link-list">
+        <li><a href="./examples/project.html"><span>示例图片作品 1</span><small>替换为你自己的标题、说明和链接</small></a></li>
+        <li><a href="./examples/project.html"><span>示例图片作品 2</span><small>替换为你自己的标题、说明和链接</small></a></li>
+        <li><a href="./examples/project.html"><span>示例图片作品 3</span><small>替换为你自己的标题、说明和链接</small></a></li>
+      </ul>
+    </section>
+  </main>
+  <footer class="site-footer shell">
+    <span>我的站点 · 公开作品集</span>
+    <span><a href="#top">回到顶部</a></span>
+  </footer>
+</body>
+</html>
