@@ -4,7 +4,6 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 import re
-import secrets
 import stat
 
 from .instance_profiles import InstanceProfileStore, _validate_id
@@ -15,6 +14,8 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 _SEGMENT = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _RESERVED = {"api", "edgegateway", "healthz"}
 INSTALL_INPUTS = (("install.md",), ("install.sh",), ("install.md", "install.sh"))
+# A distinct dispatch generation before hook attempt 1; never passed to the hook CLI.
+PRE_HOOK_CONTINUATION = -1
 _TRANSITIONS = {
     "waitingForRuntime": {"dispatching", "failed"},
     "dispatching": {"running", "needsReconciliation", "failed"},
@@ -64,6 +65,11 @@ def normalize_public_path(path: str) -> str:
     return "/" + "/".join(segments) + "/"
 
 
+def website_url(instance, path):
+    _validate_id(instance)
+    return f"https://{instance}.dola.site{normalize_public_path(path)}"
+
+
 class InstallationStore:
     """Uses the existing Host database. Callers must authenticate the instance binding."""
 
@@ -103,12 +109,12 @@ class InstallationStore:
                 CREATE TABLE IF NOT EXISTS agent_installation_dispatch (
                     instance_id TEXT NOT NULL, installation_id TEXT NOT NULL,
                     generation TEXT NOT NULL, native_agent_id TEXT NOT NULL,
-                    inputs TEXT NOT NULL, website_nonce TEXT, baseline_sha256 TEXT,
+                    inputs TEXT NOT NULL, baseline_sha256 TEXT,
                     PRIMARY KEY (instance_id, installation_id)
                 ) WITHOUT ROWID
             """)
             columns = {row["name"] for row in db.execute("PRAGMA table_info(agent_installation_dispatch)")}
-            for column in ("website_nonce", "baseline_sha256"):
+            for column in ("baseline_sha256",):
                 if column not in columns:
                     db.execute(f"ALTER TABLE agent_installation_dispatch ADD COLUMN {column} TEXT")
 
@@ -171,9 +177,9 @@ class InstallationStore:
             if dispatch is not None:
                 db.execute("""
                     INSERT INTO agent_installation_dispatch
-                        (instance_id, installation_id, generation, native_agent_id, inputs, website_nonce)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                """, (instance, installation, *dispatch, secrets.token_hex(32) if path else None))
+                        (instance_id, installation_id, generation, native_agent_id, inputs)
+                    VALUES (?, ?, ?, ?, ?)
+                """, (instance, installation, *dispatch))
             return dict(self._read(db, instance, installation))
 
     def record_website_baseline(self, instance, installation, baseline):
@@ -192,7 +198,7 @@ class InstallationStore:
             raise ValueError("Invalid installation batch size")
         with self.database._connect() as db:
             return [dict(row) for row in db.execute("""
-                SELECT i.*, d.generation, d.native_agent_id, d.inputs, d.website_nonce, d.baseline_sha256
+                SELECT i.*, d.generation, d.native_agent_id, d.inputs, d.baseline_sha256
                 FROM agent_installations i JOIN agent_installation_dispatch d
                 USING (instance_id, installation_id)
                 WHERE i.phase IN ('waitingForRuntime', 'dispatching', 'running', 'needsReconciliation', 'repairPending')
@@ -206,6 +212,13 @@ class InstallationStore:
                 UPDATE agent_installations SET updated_at_utc = ?
                 WHERE instance_id = ? AND installation_id = ? AND updated_at_utc = ?
             """, (self._now(), instance, installation, observed_at))
+
+    def continue_before_hook(self, instance, installation, thread, run):
+        with self.database._connect() as db:
+            db.execute("""UPDATE agent_installations SET phase='repairPending', run_id=NULL,
+                          repair_after=?, updated_at_utc=? WHERE instance_id=? AND installation_id=?
+                          AND phase='running' AND thread_id=? AND run_id=? AND repair_after=0""",
+                       (PRE_HOOK_CONTINUATION, self._now(), instance, installation, thread, run))
 
     def schedule_repair(self, instance, installation, thread, run, attempt, signature, *, expected="verifying"):
         """Only a verified, finished turn can yield its thread to a new diagnostic turn."""

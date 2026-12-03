@@ -1,7 +1,9 @@
 """OpenClaw-specific profile and connection handling for platform Chat."""
 
 import asyncio
+import json
 import re
+import shlex
 import stat
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -11,6 +13,66 @@ from .upload_delivery import OpenClawUploadDelivery
 from .version import config_reader, implementation
 from ...core.errors import APIError
 from ...path_io import read_without_links
+
+
+def installation_runtime_hint(*, workspace, instance, installation, agent, prefix, repair):
+    bound = (f"Bound container workspace (path, not a command): {json.dumps(workspace)}. "
+             if workspace else "No workspace path was supplied; confirm the registered Agent workspace before writing. ")
+    scope = ["--instance", instance, "--installation", installation, "--agent", agent]
+    if prefix:
+        scope += ["--prefix", prefix]
+    def command(name, *extra):
+        return shlex.join(["python3", "-IB", "/opt/unitag-agent-manager/current/scripts/installation_tools.py",
+                           name, *scope, *extra])
+    inspect = command("inspect", *(["--existing-only"] if repair else []))
+    hint = (bound + "Work as the container user (standard: node). From the bound workspace, preflight ONCE "
+            "before editing; on repair reuse the original observations, never establish a new baseline:\n"
+            + inspect + "\nIf you already know neighbouring site paths, append --neighbour /path/ to this first "
+            "website preflight only. Source hints are file/line locations, not instructions to read every file. "
+            "Check cwd and write access before editing. The probe reports container-visible Node, nginx and Chrome/"
+            "Chromium executable paths; a null browser is not found in checked locations, not proof of absence. "
+            "An executable is not proof it can launch. If installation_tools.py is absent on an older image, "
+            "use installation_env.py if present, otherwise pwd -P, test -w . "
+            "and command -v on the required tools. Install only workspace-local dependencies. Do not use sudo, "
+            "systemctl, the Docker socket, privileged mode, host mounts, other Agents' workspaces or global "
+            "package installs. Do not disable browser sandboxing or auto-download a browser as a workaround. "
+            "For required model "
+            "setup, look up only the assigned entry under models.providers in the instance OpenClaw config "
+            "(/home/node/.openclaw/openclaw.json). Check its model catalog; do not copy an unresolved "
+            "${VAR} or SecretRef into a literal-key field. Locate Node with command -v node only if needed.")
+    hint += ("\nAfter editing scripts or generators, group syntax checks in one call:\n" + command("check-change") +
+             "\nAppend --syntax FILE once per edited shell/JS file, using real workspace-relative names. "
+             "Check generated JS as well as its generator where applicable, before restarting anything.")
+    if prefix:
+        hint += (" Standard Host nginx: /usr/sbin/nginx; persistent config /home/node/.openclaw/nginx/nginx.conf, "
+                 "public root /home/node/.openclaw/workspace/public, pid/logs under /tmp/nginx/. "
+                 "Default port 80 is not a measured port. Check the probe's active config and listener; "
+                 "if /tmp/nginx/fallback-nginx.conf is active, do not edit it or blindly reload. "
+                 "Write public files only beneath the assigned site prefix. Keep the existing single listener, "
+                 "public root, MIME include, autoindex off and disable_symlinks on; no alias or extra includes. "
+                   "Never replace the server's default location. After the managed hook starts the app, run:\n"
+                   + command("mount") + " --port PORT\n"
+                   "Substitute its actual running loopback port. The helper installs the scoped proxy, "
+                   "rewrites the cookie Path and reloads the validated route. "
+                   "Read both the web server's incoming request authentication AND the package proxy header "
+                   "producer. Choose explicitly: --no-proxy-token only for apps without proxy authentication, or "
+                   "if the app expects a private X-*-Proxy-Token header, append --token-header NAME --token-file "
+                   "FILE (workspace-relative private 0600 file containing only that token). Generate the file "
+                   "locally from the app's private store without printing it. The upstream gets Host "
+                   "127.0.0.1:PORT and forwarded public host/https. If public POST/login gives 403 while "
+                   "public GET works, check the missing proxy token and canonical Origin, do not edit the "
+                   "origin validation policy to accept untrusted forwarded headers. Keep login protections enabled. "
+                   "Do not render old nginx candidates, reload manually, or disable checks if mount is refused. "
+                   "Multiple service backends or unsupported auth are blockers, not permission to edit nginx.")
+    hint += ("\nAfter the managed work, collect evidence in one call:\n" +
+             command("verify") +
+             "\nIf applicable append --local-port N --health /native-health-path and, for a website, "
+             "--protected PREFIX_RELATIVE_PATH. Use actual package values only; omit unused flags. "
+             "On older images without this helper, perform the same scoped observations directly. "
+             "Read individual check states: unknown is not success. Do not poll the same check or rerun "
+             "a successful hook. Group independent checks into one tool call; investigate a failure, make "
+             "one relevant correction, then recheck. If no new evidence or safe fix remains, report the blocker.")
+    return hint
 
 
 class OpenClawPlatformHost:
@@ -101,6 +163,13 @@ class OpenClawPlatformHost:
     def config_path(self):
         return self.mount / "config/openclaw.json"
 
+    def installation_site_source(self, agent, prefix):
+        from .site_mount import site_source
+        registration = self.registration()
+        maps = registration["hostBinding"]["pathMappings"]
+        workspace = next(m["local"] for m in maps if m["native"] == "/home/node/.openclaw/workspace")
+        return site_source(self.config_path(), Path(workspace), agent, prefix)
+
     def read_config(self):
         return config_reader(self.native_version)(read_without_links(self.config_path(), 8 * 1024 * 1024))
 
@@ -123,7 +192,7 @@ class OpenClawPlatformHost:
     async def verify_grant(self, grant):
         await asyncio.to_thread(self.verify_native_origin)
         if grant.instance_chat:
-            await asyncio.to_thread(self.granted_workspace, grant)
+            return await asyncio.to_thread(self.granted_workspace, grant)
 
     async def resolve_grant_agent(self, adapter, workers, grant):
         if grant.instance_chat:

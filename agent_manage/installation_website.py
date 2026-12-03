@@ -1,25 +1,14 @@
 """Verify an installation's public output over its canonical website route."""
 
 import hashlib
-import re
-import secrets
 
 from aiohttp import ClientError
 
-from .core.agent_installations import normalize_public_path
-from .core.instance_profiles import _validate_id
+from .core.agent_installations import website_url
 
 
-_PROOF = re.compile(r"[0-9a-f]{64}")
+
 _MAX_PAGE_BYTES = 4 * 1024 * 1024
-
-
-def website_urls(instance, path, nonce):
-    _validate_id(instance)
-    if not isinstance(nonce, str) or not _PROOF.fullmatch(nonce):
-        raise ValueError("Invalid website verification identifier")
-    page = f"https://{instance}.dola.site{normalize_public_path(path)}"
-    return page, f"{page}installation-{nonce}.txt"
 
 
 async def _read_response(client, url, limit, *, allow_missing=False):
@@ -28,6 +17,8 @@ async def _read_response(client, url, limit, *, allow_missing=False):
         if allow_missing and response.status == 404:
             return b""
         if response.status != 200 or response.headers.get("Content-Encoding", "identity") != "identity":
+            return None
+        if not allow_missing and response.content_type != "text/html":
             return None
         if response.content_length is not None and response.content_length > limit:
             return None
@@ -39,8 +30,8 @@ async def _read_response(client, url, limit, *, allow_missing=False):
         return data
 
 
-async def website_baseline(client, instance, path, nonce):
-    page, _ = website_urls(instance, path, nonce)
+async def website_baseline(client, instance, path):
+    page = website_url(instance, path)
     try:
         response = await _read_response(client, page, _MAX_PAGE_BYTES, allow_missing=True)
         if response is None:
@@ -50,19 +41,14 @@ async def website_baseline(client, instance, path, nonce):
         return None
 
 
-async def verify_installation_website(client, instance, path, nonce, baseline):
-    page_url, proof_url = website_urls(instance, path, nonce)
+async def verify_installation_website(client, instance, path, source, baseline):
+    if not source or not baseline:
+        return False
     try:
-        proof = await _read_response(client, proof_url, 130)
-        if not proof:
+        page = await _read_response(client, website_url(instance, path), _MAX_PAGE_BYTES)
+        if not page:
             return False
-        try:
-            lines = proof.decode("ascii").splitlines()
-        except UnicodeDecodeError:
-            return False
-        if len(lines) != 2 or lines[0] != nonce or not _PROOF.fullmatch(lines[1]) or lines[1] == baseline:
-            return False
-        page = await _read_response(client, page_url, _MAX_PAGE_BYTES)
-        return bool(page) and secrets.compare_digest(hashlib.sha256(page).hexdigest(), lines[1])
+        digest = hashlib.sha256(page).hexdigest()
+        return digest != baseline and (source == "managed-proxy" or source == digest)
     except (ClientError, TimeoutError):
         return False

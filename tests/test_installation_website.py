@@ -18,7 +18,7 @@ try:
     from aiohttp import ClientSession, web
     from aiohttp.test_utils import TestServer
     from agent_manage.host_installation_worker import run_installation_batch
-    from agent_manage.installation_website import verify_installation_website, website_baseline, website_urls
+    from agent_manage.installation_website import verify_installation_website, website_baseline, website_url
 except ModuleNotFoundError:
     web = None
 
@@ -38,7 +38,7 @@ class InstallationWebsiteTests(unittest.IsolatedAsyncioTestCase):
             service = Service(root / "chat")
             native = NativeFixture()
             service.adapters["alpha"] = native
-            host = SimpleNamespace(verify_grant=AsyncMock(), connect=AsyncMock(), config_path=lambda: root / "openclaw.json",
+            host = SimpleNamespace(verify_grant=AsyncMock(return_value=None), connect=AsyncMock(), config_path=lambda: root / "openclaw.json",
                                    resolve_grant_agent=AsyncMock(return_value="agent-1"))
             pool = SimpleNamespace(engine="openclaw", host=host, acquire=AsyncMock(),
                                    release=AsyncMock(), runtime_service=AsyncMock(return_value=service))
@@ -52,10 +52,8 @@ class InstallationWebsiteTests(unittest.IsolatedAsyncioTestCase):
                 return InstallationStore(InstanceProfileStore(root)).get("alpha", "setup-1")
             try:
                 async with TestServer(app) as server, ClientSession() as client:
-                    def urls(instance, path, nonce):
-                        return (server.make_url("/game/index.html"),
-                                server.make_url("/game/installation-" + nonce + ".txt"))
-                    with patch("agent_manage.installation_website.website_urls", side_effect=urls):
+                    host.installation_site_source = Mock(return_value=None)
+                    with patch("agent_manage.installation_website.website_url", return_value=server.make_url("/game/index.html")):
                         phases = [poll()["phase"]]
                         for _ in range(10):
                             await run_installation_batch(store, pools, client)
@@ -73,9 +71,7 @@ class InstallationWebsiteTests(unittest.IsolatedAsyncioTestCase):
                         await run_installation_batch(store, pools, client)
                         self.assertEqual(poll()["phase"], "verifying")
                         self.assertFalse(store.websites("alpha"))
-                        nonce = store.dispatchable()[0]["website_nonce"]
-                        (site / ("installation-" + nonce + ".txt")).write_text(
-                            nonce + "\n" + hashlib.sha256(page).hexdigest())
+                        host.installation_site_source.return_value = hashlib.sha256(page).hexdigest()
                         await run_installation_batch(store, pools, client)
                         await run_installation_batch(store, pools, client)
                         self.assertEqual(poll()["phase"], "installed")
@@ -101,67 +97,52 @@ class InstallationWebsiteTests(unittest.IsolatedAsyncioTestCase):
                 listener.bind(("127.0.0.1", 0))
                 port = listener.getsockname()[1]
             (root / "nginx.conf").write_text(f"user {__import__('pwd').getpwuid(os.getuid()).pw_name};\n"
-                f"daemon off; events {{}} http {{ server {{ listen 127.0.0.1:{port} ssl; "
+                f"daemon off; events {{}} http {{ default_type text/html; server {{ listen 127.0.0.1:{port} ssl; "
                 f"ssl_certificate {root}/cert; ssl_certificate_key {root}/key; root {root}/html; }} }}")
             proc = subprocess.Popen(["nginx", "-p", directory, "-c", str(root / "nginx.conf")],
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
-                nonce = "a" * 64
                 url = f"https://127.0.0.1:{port}/game/"
-                proof = f"installation-{nonce}.txt"
                 ctx = ssl.create_default_context(cafile=str(root / "cert"))
                 async with ClientSession(connector=TCPConnector(ssl=ctx)) as client:
-                    with patch("agent_manage.installation_website.website_urls", return_value=(url, url + proof)):
+                    with patch("agent_manage.installation_website.website_url", return_value=url):
                         (site / "index.html").write_bytes(b"old")
                         for _ in range(100):
-                            baseline = await website_baseline(client, "alpha", "/game/", nonce)
+                            baseline = await website_baseline(client, "alpha", "/game/")
                             if baseline is not None: break
                             await asyncio.sleep(.05)
                         self.assertEqual(baseline, hashlib.sha256(b"old").hexdigest())
                         (site / "index.html").write_bytes(b"new")
-                        self.assertFalse(await verify_installation_website(client, "alpha", "/game/", nonce, baseline))
-                        (site / proof).write_text(nonce + "\n" + hashlib.sha256(b"new").hexdigest())
-                        self.assertTrue(await verify_installation_website(client, "alpha", "/game/", nonce, baseline))
+                        self.assertFalse(await verify_installation_website(client, "alpha", "/game/", None, baseline))
+                        self.assertTrue(await verify_installation_website(client, "alpha", "/game/", hashlib.sha256(b"new").hexdigest(), baseline))
             finally:
                 proc.terminate()
                 proc.wait(timeout=10)
 
-    async def test_new_proof_must_match_a_changed_page_and_no_redirect_is_allowed(self):
-        nonce = "a" * 64
-        self.assertEqual(website_urls("alpha", "/ball-game", nonce)[0], "https://alpha.dola.site/ball-game/")
-        page = b"original page"
-        proof = b""
-        redirect = False
-
-        async def index(_):
-            return web.Response(body=page)
-
-        async def marker(_):
-            if redirect:
-                raise web.HTTPFound("/elsewhere")
-            return web.Response(body=proof)
-
-        async def elsewhere(_):
-            self.fail("Verification followed a redirect")
-
+    async def test_bound_route_needs_changed_html_without_redirect(self):
+        self.assertEqual(website_url("alpha", "/ball-game"), "https://alpha.dola.site/ball-game/")
+        state = [200, "old", "text/html"]
+        requests = []
+        async def index(request):
+            requests.append(request.path)
+            return web.Response(status=state[0], text=state[1], content_type=state[2],
+                                headers={"Location": "/elsewhere"} if state[0] == 302 else {})
         app = web.Application()
-        app.router.add_get("/ball-game/", index)
-        app.router.add_get("/proof", marker)
-        app.router.add_get("/elsewhere", elsewhere)
-        async with TestServer(app) as server, ClientSession(auto_decompress=False) as client:
-            with patch("agent_manage.installation_website.website_urls", return_value=(
-                server.make_url("/ball-game/"), server.make_url("/proof"),
-            )):
-                baseline = await website_baseline(client, "alpha", "/ball-game/", nonce)
-                self.assertEqual(baseline, hashlib.sha256(page).hexdigest())
-                proof = f"{nonce}\n{baseline}\n".encode()
-                self.assertFalse(await verify_installation_website(client, "alpha", "/ball-game/", nonce, baseline))
-                page = b"new installation output"
-                self.assertFalse(await verify_installation_website(client, "alpha", "/ball-game/", nonce, baseline))
-                proof = f"{nonce}\n{hashlib.sha256(page).hexdigest()}\n".encode()
-                self.assertTrue(await verify_installation_website(client, "alpha", "/ball-game/", nonce, baseline))
-                redirect = True
-                self.assertFalse(await verify_installation_website(client, "alpha", "/ball-game/", nonce, baseline))
+        app.router.add_get("/{rest:.*}", index)
+        async with TestServer(app) as server, ClientSession() as client:
+            with patch("agent_manage.installation_website.website_url", return_value=server.make_url("/game/")):
+                baseline = await website_baseline(client, "alpha", "/game/")
+                for status, body, mime, source, wanted in (
+                    (200, "old", "text/html", "managed-proxy", False),
+                    (200, "new", "text/html", None, False),
+                    (200, "new", "text/html", hashlib.sha256(b"other").hexdigest(), False),
+                    (302, "new", "text/html", "managed-proxy", False),
+                    (200, "new", "text/plain", "managed-proxy", False),
+                    (200, "", "text/html", "managed-proxy", False),
+                    (200, "new", "text/html", "managed-proxy", True)):
+                    state[:] = status, body, mime
+                    self.assertEqual(await verify_installation_website(client, "alpha", "/game/", source, baseline), wanted)
+                self.assertEqual(set(requests), {"/game/"})
 
     async def test_worker_does_not_register_failed_proof_and_rechecks_container_generation(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -174,7 +155,7 @@ class InstallationWebsiteTests(unittest.IsolatedAsyncioTestCase):
             store.advance("alpha", "setup-1", "dispatching", "running", run_id="run-1")
             store.advance("alpha", "setup-1", "running", "verifying")
             current = generation
-            pools = SimpleNamespace(admits=lambda instance, token: instance == "alpha" and token == current)
+            pools = SimpleNamespace(select=Mock(), admits=lambda instance, token: instance == "alpha" and token == current)
 
             async def replace_container(*_):
                 nonlocal current

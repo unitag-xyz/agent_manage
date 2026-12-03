@@ -18,6 +18,7 @@ from .manager_core import ManagerCore
 from .model_management import ModelManagementMixin
 from ...models import AddAgentRequest, AddAgentsRequest, CreateInstanceRequest
 from ...core.agent_installations import installation_inputs, normalize_public_path
+from ...path_io import read_without_links
 from ...template_download import replace_template_archive
 from .provisioning import ProvisioningMixin
 from ...settings import normalize_image_quality, normalize_public_base_url, normalize_shop
@@ -33,6 +34,15 @@ def _sha256_stream(stream):
     for chunk in iter(lambda: stream.read(65536), b""):
         digest.update(chunk)
     return digest.digest()
+
+
+def _legacy_website_package(package):
+    try:
+        metadata = json.loads(read_without_links(package / "runtime-manifest.json", 64 << 10))
+    except (OSError, ValueError, RecursionError):
+        return False
+    return (isinstance(metadata, dict) and type(metadata.get("schemaVersion")) is int
+            and metadata["schemaVersion"] == 1 and metadata.get("packageType") == "agent-with-website-source")
 
 
 @install_boundaries
@@ -216,13 +226,16 @@ class InstanceManagerV2(
                     item = {"agent_name": name, "inputs": list(inputs), "state": "awaitingHost"}
                     manifest = self._load_template_manifest(package)
                     path = manifest.get("publicPath")
-                    if path is None and manifest.get("hasWebsite") is True:
+                    if path is None and (manifest.get("hasWebsite") is True or
+                                         ("hasWebsite" not in manifest and _legacy_website_package(package))):
                         identify = manifest.get("id")
                         if not isinstance(identify, str) or "/" in identify:
                             raise ValueError("A website template without publicPath needs a path-safe id")
                         path = f"/{identify}/"
                     if path is not None:
                         item["publicPath"] = normalize_public_path(path)
+                        from .site_mount import assign
+                        assign(self.config_path, name, workspace, item["publicPath"])
                     pending.append(item)
             return pending
         results = []

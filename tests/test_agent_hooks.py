@@ -169,6 +169,30 @@ class AgentHooksTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 manager._install_agent_hooks([], ['native-name'], [self.workspace], package_dirs=[template])
 
+            legacy = template / 'runtime-manifest.json'
+            for version, kind, override, expected in (
+                (1, 'agent-with-website-source', '', '/demo/'),
+                (1, 'agent-with-website-source', 'hasWebsite: false\n', None),
+                (1, 'agent-with-website-source', 'publicPath: /custom\n', '/custom/'),
+                (2, 'agent-with-website-source', '', None),
+                (1, 'agent', '', None),
+            ):
+                with self.subTest(version=version, kind=kind, override=override):
+                    manifest.write_text('id: demo\n' + override)
+                    legacy.write_text(json.dumps({'schemaVersion': version, 'packageType': kind}))
+                    result = manager._install_agent_hooks([], ['native-name'], [self.workspace], package_dirs=[template])
+                    self.assertEqual(result[0].get('publicPath'), expected)
+            manifest.write_text('id: demo\n')
+            legacy.write_text('invalid json')
+            self.assertNotIn('publicPath', manager._install_agent_hooks(
+                [], ['native-name'], [self.workspace], package_dirs=[template])[0])
+            legacy.unlink()
+            target = self.root / 'outside.json'
+            target.write_text(json.dumps({'schemaVersion': 1, 'packageType': 'agent-with-website-source'}))
+            legacy.symlink_to(target)
+            self.assertNotIn('publicPath', manager._install_agent_hooks(
+                [], ['native-name'], [self.workspace], package_dirs=[template])[0])
+
     def test_failure_is_returned_redacted_and_retry_is_possible(self):
         self.script('install', 'echo model-secret-test; echo "password=generated-secret" >&2; exit 9')
         with self.assertRaises(HookError) as caught:

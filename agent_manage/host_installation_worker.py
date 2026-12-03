@@ -16,6 +16,27 @@ from .path_io import read_without_links
 LOG = logging.getLogger(__name__)
 
 
+async def _hook_not_started(pools, row):
+    instance, generation = row["instance_id"], row["generation"]
+    config = pools.select(instance, generation).host.config_path()
+    receipt = config.parent / "agent-manage" / "hooks" / (row["native_agent_id"] + ".json")
+
+    def check():
+        try:
+            read_without_links(config, 4 << 20)
+            for path in (receipt, receipt.with_suffix(".lock")):
+                try:
+                    read_without_links(path, 0)
+                except FileNotFoundError:
+                    continue
+                return False
+        except (OSError, ValueError):
+            return False
+        return True
+
+    return await asyncio.to_thread(check) and pools.admits(instance, generation)
+
+
 async def _hook_receipt(pools, row):
     instance, generation = row["instance_id"], row["generation"]
     host = pools.select(instance, generation).host
@@ -45,7 +66,7 @@ async def run_installation_batch(store, pools, http):
         instance, installation = row["instance_id"], row["installation_id"]
         try:
             async with asyncio.timeout(20):
-                nonce, path, baseline = row["website_nonce"], row["public_path"], row["baseline_sha256"]
+                path, baseline = row["public_path"], row["baseline_sha256"]
                 inputs = row["inputs"].split(",")
                 if not pools.admits(instance, row["generation"]):
                     return
@@ -66,15 +87,15 @@ async def run_installation_batch(store, pools, http):
                                                     binding=row["agent_binding"], thread=row["thread_id"], run=row["run_id"],
                                                     succeeded=succeeded)
                             return
-                    if (nonce and baseline and await verify_installation_website(http, instance, path, nonce, baseline)
+                    host = pools.select(instance, row["generation"]).host
+                    source = await asyncio.to_thread(host.installation_site_source, row["native_agent_id"], path)
+                    if (await verify_installation_website(http, instance, path, source, baseline)
                             and pools.admits(instance, row["generation"])):
                         await asyncio.to_thread(store.advance, instance, installation, "verifying",
                                                 "installed", website_verified=True, expected_repair=row["repair_after"])
                     return
                 if path and row["phase"] == "waitingForRuntime" and baseline is None:
-                    if not nonce:
-                        return  # Older development rows cannot be promoted without a fresh proof.
-                    baseline = await website_baseline(http, instance, path, nonce)
+                    baseline = await website_baseline(http, instance, path)
                     if baseline is None:
                         return
                     await asyncio.to_thread(store.record_website_baseline, instance, installation, baseline)
@@ -84,8 +105,9 @@ async def run_installation_batch(store, pools, http):
                 ) as dispatcher:
                     async def repair_receipt():
                         return _repair_attempt(await _hook_receipt(pools, row))
-                    state = await dispatcher.tick(instance, installation, inputs, website_nonce=nonce,
-                                                  repair_receipt=repair_receipt)
+                    state = await dispatcher.tick(instance, installation, inputs,
+                                                  repair_receipt=repair_receipt,
+                                                  hook_not_started=lambda: _hook_not_started(pools, row))
                     # Keep the internal lease alive until any Manager write it just accepted has settled.
                     if state["phase"] in ("waitingForRuntime", "dispatching"):
                         await dispatcher.settle_submission()

@@ -1,0 +1,175 @@
+import unittest
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.cookies import SimpleCookie
+import os
+import shutil
+import socket
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from agent_manage.adapters.openclaw.site_mount import render_mount
+from agent_manage.adapters.openclaw import site_mount as mount
+
+
+class SiteMountTests(unittest.TestCase):
+    config = "events {} http { server { location = /neighbour/ { return 200; } location / { try_files $uri =404; } } }"
+    args = ("/demo/", 4399, "f" * 64)
+
+    def test_scoped_and_repeatable(self):
+        candidate = render_mount(self.config, *self.args)
+        self.assertIn("location /demo/ {", candidate)
+        self.assertIn("proxy_pass http://127.0.0.1:4399/;", candidate)
+        self.assertIn("proxy_cookie_path ~^/$ /demo/;", candidate)
+        self.assertIn("location / { try_files $uri =404; }", candidate)
+        self.assertEqual(render_mount(candidate, *self.args), candidate)
+
+    def test_source_belongs_to_assigned_workspace_and_prefix(self):
+        import hashlib
+        import json
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / "openclaw.json"
+            workspace = root / "native-agent"
+            sites = root / "separate-workspace-mount"
+            mount.assign(config, "agent", workspace, "/demo/")
+            nginx = root / "nginx/nginx.conf"
+            nginx.parent.mkdir()
+            owner = hashlib.sha256(json.dumps([str(workspace.resolve()), "agent", "/demo/"]).encode()).hexdigest()
+            nginx.write_text(render_mount(self.config, "/demo/", 4300, owner))
+            self.assertEqual(mount.site_source(config, sites, "agent", "/demo/"), "managed-proxy")
+            self.assertIsNone(mount.site_source(config, sites, "agent", "/other/"))
+            self.assertIsNone(mount.site_source(config, sites, "other", "/demo/"))
+            nginx.write_text(render_mount(self.config, "/demo/", 4300, "f" * 64))
+            self.assertIsNone(mount.site_source(config, sites, "agent", "/demo/"))
+            nginx.write_text(self.config)
+            index = sites / "public/demo/index.html"
+            index.parent.mkdir(parents=True)
+            index.write_bytes(b"real static page")
+            self.assertEqual(mount.site_source(config, sites, "agent", "/demo/"),
+                             hashlib.sha256(index.read_bytes()).hexdigest())
+
+    def test_refuses_existing_or_ambiguous_location(self):
+        for block in ["location = /demo/x { return 200; }", "location /demo { return 404; }",
+                      "location ~ ^/demo { return 204; }", 'location "/demo/" { return 204; }']:
+            with self.subTest(block=block), self.assertRaises(ValueError):
+                render_mount(self.config.replace("location / {", block+" location / {"), *self.args)
+        with self.assertRaises(ValueError):
+            render_mount(self.config, "/demo/", 80, "f" * 64)
+
+    def test_optional_proxy_credential_cannot_inject_config_or_override_forwarding(self):
+        for header, value in [("Authorization", "x" * 24), ("X-App-Proxy-Token", "broken;\n}"),
+                              ("X-Custom-Proxy-Token", None)]:
+            with self.assertRaises(ValueError):
+                render_mount(self.config, *self.args, header=header, token=value)
+
+    @unittest.skipUnless(os.getenv("INSTALL_TEST_NATIVE_NGINX") and shutil.which("nginx"), "native nginx gate")
+    def test_native_nginx_preserves_scoped_cookie_and_only_rewrites_root_cookie(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Set-Cookie", "session=test; Path=" + ("/" if self.path == "/root" else "/demo/")
+                                 + "; HttpOnly; SameSite=Strict")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as app:
+            server = threading.Thread(target=app.serve_forever, daemon=True)
+            server.start()
+            try:
+                with socket.socket() as picker:
+                    picker.bind(("127.0.0.1", 0))
+                    port = picker.getsockname()[1]
+                config = ("pid " + tmp + "/nginx.pid; error_log stderr; events {} http { access_log off; "
+                          + f"server {{ listen 127.0.0.1:{port}; location / {{ return 204; }} }} }}")
+                cfg = Path(tmp) / "nginx.conf"
+                cfg.write_text(render_mount(config, "/demo/", app.server_port, "b" * 64))
+                with subprocess.Popen(["nginx", "-p", tmp, "-c", str(cfg), "-g", "daemon off;"],
+                                      stderr=subprocess.DEVNULL) as proc:
+                    try:
+                        for _ in range(100):
+                            try:
+                                with socket.create_connection(("127.0.0.1", port), timeout=.2):
+                                    break
+                            except OSError:
+                                if proc.poll() is not None:
+                                    self.fail("nginx rejected generated config")
+                                time.sleep(.025)
+                        for path in ("/demo/root", "/demo/already-scoped"):
+                            h = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                            try:
+                                h.request("GET", path)
+                                r = h.getresponse()
+                                self.assertEqual(r.status, 200)
+                                cookie = SimpleCookie(r.getheader("Set-Cookie"))["session"]
+                                self.assertEqual(cookie["path"], "/demo/")
+                                self.assertTrue(cookie["secure"] and cookie["httponly"])
+                                self.assertEqual(cookie["samesite"], "Strict")
+                            finally:
+                                h.close()
+                    finally:
+                        proc.terminate()
+            finally:
+                app.shutdown()
+                server.join(2)
+
+    def test_only_same_generated_mount_can_gain_auth_without_moving_the_listener(self):
+        plain = render_mount(self.config, *self.args)
+        secured = render_mount(plain, *self.args, header="X-App-Proxy-Token", token="a" * 48)
+        self.assertEqual(secured.count("location /demo/ {"), 1)
+        self.assertIn("X-App-Proxy-Token", secured)
+        with self.assertRaises(ValueError):
+            render_mount(secured, *self.args)
+        with self.assertRaises(ValueError):
+            render_mount(plain.replace("proxy_buffering off", "proxy_buffering on"), *self.args,
+                         header="X-App-Proxy-Token", token="a" * 48)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux socket ownership")
+    def test_loopback_listener_must_belong_to_workspace(self):
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as other:
+            with subprocess.Popen([sys.executable, "-u", "-c",
+                    "import socket,time;s=socket.socket();s.bind(('127.0.0.1',0));s.listen();"
+                    "print(s.getsockname()[1]);time.sleep(20)"], cwd=root, stdout=subprocess.PIPE) as proc:
+                try:
+                    port = int(proc.stdout.readline())
+                    self.assertTrue(mount._owned_listener(Path(root), port))
+                    self.assertFalse(mount._owned_listener(Path(other), port))
+                finally:
+                    proc.terminate()
+
+    def test_failed_reload_restores_original_and_outside_drift_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / ".openclaw/openclaw.json"
+            cfg.parent.mkdir()
+            live = root / "nginx.conf"
+            live.write_text(self.config)
+            mount.assign(cfg, "demo", root, "/demo/")
+            args = SimpleNamespace(prefix="/demo/", agent="demo", installation="setup", port=4399,
+                                   token_header=None, token_file=None)
+            before = {"outsideRoutes": mount.route_stamp(self.config, "/demo/")}
+            with patch.object(Path, "home", return_value=root), patch.object(Path, "cwd", return_value=root), \
+                    patch.object(mount.os, "geteuid", return_value=1000), \
+                    patch.object(mount, "NGINX_CONFIG_PATH", live), patch.object(mount, "PUBLIC_ROOT", root), \
+                    patch.object(mount, "_owned_listener", return_value=True), \
+                    patch.object(mount, "validate_nginx_config"), patch.object(mount.subprocess, "run") as run:
+                run.side_effect = [None, subprocess.CalledProcessError(1, "nginx"), None]
+                with self.assertRaises(subprocess.CalledProcessError):
+                    mount.apply_mount(args, before, str(live))
+                self.assertEqual(live.read_text(), self.config)
+                self.assertEqual(run.call_count, 3)
+                run.reset_mock()
+                newer = self.config.replace("return 200;", "return 204;")
+                live.write_text(newer)
+                with self.assertRaises(ValueError):
+                    mount.apply_mount(args, before, str(live))
+                run.assert_not_called()
+                self.assertEqual(live.read_text(), newer)

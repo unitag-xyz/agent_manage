@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- Stop requiring an installation Agent to create a public website proof file. The
+  Host checks the assigned site source and the actual public HTML instead.
+
+- Add a scoped Host installation helper for one workspace-owned HTTP listener
+  under one assigned website prefix. It renders and tests its own nginx block
+  instead of asking the Agent to rewrite the shared configuration.
+
+- Recognize the explicit website type in a version 1 runtime manifest when a legacy
+  template does not declare its website settings. An explicit template setting wins.
+- Allow one continuation in the original installation conversation when a completed
+  run never started the managed hook. Do not replay unknown or locked executions.
+- Check a website's declared client prefix in its served HTML on request; successful
+  anonymous HTTP probes alone are not proof that browser interactions work.
+
+- Make Host installation chat instructions distinguish the managed hook, optional
+  application model setup, and verified website delivery. Repair turns include the
+  exact failed attempt without asking for a fresh install.
+- Include the verified native workspace, container operation limits and a
+  read-only local environment check in OpenClaw Host installation instructions.
+- Batch installation preflight, workspace syntax/route comparisons and anonymous
+  website checks in local tools. Repair instructions reuse the original baseline;
+  no new ZIP fields are required.
+
 ## 1.0.018 - 2026-12-01
 
 - Add opt-in Host installation sessions observable in Chat2. Instruction-only

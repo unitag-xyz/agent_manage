@@ -6,19 +6,14 @@ server lease for the bound Agent. Browser sessions do not own this work.
 
 import asyncio
 
-from .agent_installations import installation_request_ids
+from .agent_installations import INSTALL_INPUTS, PRE_HOOK_CONTINUATION, installation_request_ids
 from .errors import APIError
-
-
-_INSTRUCTIONS = {
-    ("install.md",): "Follow install.md in this Agent workspace and complete the installation.",
-    ("install.sh",): "Execute install.sh in this Agent workspace and verify its installation result.",
-    ("install.md", "install.sh"): "Follow install.md in this Agent workspace to execute install.sh and verify the installation.",
-}
+from .installation_prompt import installation_prompt
 
 
 class InstallationDispatcher:
-    def __init__(self, installations, chat_service, lease, runtime_id, agent_id, agent_binding, native_agent_id=None):
+    def __init__(self, installations, chat_service, lease, runtime_id, agent_id, agent_binding, native_agent_id=None,
+                 *, runtime_hint=None):
         self.installations = installations
         self.chat = chat_service
         self.lease = lease
@@ -26,6 +21,7 @@ class InstallationDispatcher:
         self.agent_id = agent_id
         self.agent_binding = agent_binding
         self.native_agent_id = native_agent_id
+        self.runtime_hint = runtime_hint
         self._writes = set()
 
     async def _call(self, method, **params):
@@ -57,10 +53,9 @@ class InstallationDispatcher:
             raise APIError("DISPATCH_UNKNOWN", "Installation operation is ambiguous")
         return items[0] if items else None
 
-    async def tick(self, instance, installation, inputs, *, website_nonce=None, repair_receipt=None):
+    async def tick(self, instance, installation, inputs, *, repair_receipt=None, hook_not_started=None):
         """One short scheduling step. Never waits for model output."""
-        message = _INSTRUCTIONS.get(tuple(inputs))
-        if message is None:
+        if tuple(inputs) not in INSTALL_INPUTS:
             raise ValueError("An installation must have recognized template inputs")
         if instance != self.runtime_id or list(self.lease.context["agentIds"]) != [self.agent_id]:
             raise APIError("FORBIDDEN", "Installation dispatch requires the target Agent scope")
@@ -69,43 +64,28 @@ class InstallationDispatcher:
             raise APIError("NOT_FOUND", "Installation not found")
         if row["agent_binding"] != self.agent_binding:
             raise APIError("FORBIDDEN", "Installation belongs to another Agent binding")
-        if "install.sh" in inputs:
-            message += (f" Use python3 /opt/unitag-agent-manager/current/scripts/agentctl.py agent-install "
-                        f"--if-needed --installation-id {installation} --agent {self.native_agent_id or self.agent_binding} "
-                        "to execute the script through the lifecycle hook. "
-                        "If a hook exits with an error, inspect its redacted stderr, install.md if present, and the "
-                        "actual workspace and service state. Explain the diagnosis and repair in this thread. "
-                        "Fix the cause within the target workspace; preserve existing data, routes and completed steps. "
-                        "Only once it is safe to repeat the failed hook (make partial steps idempotent if needed), "
-                        "run the same command with --resume-after N, using resume_after from its latest error. "
-                        "This retries only the failed hook. Do not invoke bash directly, force, invent a new ID, "
-                        "or blindly repeat unchanged work. If the cause cannot be safely fixed, report the specific "
-                        "blocker here and use --blocked-after N instead. Never treat an unknown outcome as a failed attempt.")
-        if website_nonce:
-            path = row["public_path"]
-            message += (f" Publish the delivered site at {path}. Configure the site's base URL and Nginx "
-                        f"so its page, assets, and API work under {path}. Preserve the root route and other "
-                        "sites; report a conflict instead of overwriting them. Validate the Nginx configuration "
-                        "before reloading and verify the mounted site. Once the site is ready, publish "
-                        f"{path}installation-{website_nonce}.txt with exactly two ASCII lines: "
-                        f"first {website_nonce}, second the lowercase SHA-256 of the public page "
-                        "body at that path. Do not include secrets in the output.")
         phase = row["phase"]
+        def instructions():
+            return installation_prompt(instance, installation, self.native_agent_id or self.agent_binding, inputs,
+                                       repair_after=row["repair_after"], public_path=row["public_path"],
+                                       runtime_hint=self.runtime_hint)
+
         def advance(next_phase, **kwargs):
             return self.installations.advance(instance, installation, phase, next_phase,
                                               expected_repair=row["repair_after"], **kwargs)
 
         thread_request, run_request = installation_request_ids(instance, installation)
-        if row["repair_after"]:
+        if row["repair_after"] == PRE_HOOK_CONTINUATION:
+            run_request += "-continue-before-hook"
+        elif row["repair_after"]:
             run_request += f'-repair-{row["repair_after"]}'
         if phase == "repairPending":
             thread = await self._call("threads.get", threadId=row["thread_id"])
             if "currentSegmentId" not in thread:
                 raise APIError("NOT_READY", "Installation thread has no verified segment", retryable=True)
+            message = instructions()
             if advance("dispatching"):
-                await self._write("runs.create", threadId=row["thread_id"],
-                                  message=(f"Continue the existing installation, not a new install. "
-                                           f"The last failed hook attempt was {row['repair_after']}. " + message),
+                await self._write("runs.create", threadId=row["thread_id"], message=message,
                                   expectedCurrentSegmentId=thread["currentSegmentId"], clientRequestId=run_request)
             return self.installations.get(instance, installation)
         if phase == "waitingForRuntime":
@@ -121,6 +101,7 @@ class InstallationDispatcher:
                 if "currentSegmentId" not in thread:
                     raise APIError("NOT_READY", "Installation thread has no verified segment", retryable=True)
                 segment_id = thread["currentSegmentId"]
+                message = instructions()
                 if advance("dispatching", thread_id=result["threadId"]):
                     await self._write("runs.create", threadId=result["threadId"], message=message,
                                      expectedCurrentSegmentId=segment_id, clientRequestId=run_request)
@@ -156,7 +137,14 @@ class InstallationDispatcher:
             if result.get("observation") == "known":
                 if result.get("status") == "completed":
                     docs_only = tuple(inputs) == ("install.md",) and not row["public_path"]
-                    advance("installed" if docs_only else "verifying")
+                    if (phase == "running" and "install.sh" in inputs and row["repair_after"] <= 0
+                            and hook_not_started and await hook_not_started()):
+                        if row["repair_after"] == PRE_HOOK_CONTINUATION:
+                            advance("failed", error_code="INSTALL_HOOK_NOT_STARTED")
+                        else:
+                            self.installations.continue_before_hook(instance, installation, row["thread_id"], row["run_id"])
+                    else:
+                        advance("installed" if docs_only else "verifying")
                 elif result.get("status") in ("failed", "cancelled", "timed_out"):
                     attempt = (await repair_receipt() if result["status"] == "failed" and "install.sh" in inputs
                                and repair_receipt is not None else None)

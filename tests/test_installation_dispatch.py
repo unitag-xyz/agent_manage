@@ -16,6 +16,7 @@ class ChatLedger:
     def __init__(self, lose_run_reply=False):
         self.operations = {}
         self.run_submissions = 0
+        self.messages = []
         self.lose_run_reply = lose_run_reply
         self.recovered_runs = []
 
@@ -35,7 +36,7 @@ class ChatLedger:
         elif method == "runs.create":
             assert params["threadId"] == "thread-1"
             assert params["expectedCurrentSegmentId"] is None
-            assert "install.md" in params["message"] and "install.sh" in params["message"]
+            self.messages.append(params["message"])
             self.run_submissions += 1
             result = {"status": "completed", "result": {"threadId": "thread-1", "runId": "run-1"}}
             self.operations[method, params["clientRequestId"]] = result
@@ -82,6 +83,79 @@ class InstallationDispatcherTests(unittest.IsolatedAsyncioTestCase):
     def dispatcher(self, chat):
         return InstallationDispatcher(self.store, chat, self.lease, "alpha", "agent-1", "binding-1")
 
+    async def test_first_message_uses_scoped_host_hints_and_canonical_website(self):
+        import json
+        from agent_manage.adapters.openclaw.platform_host import OpenClawPlatformHost
+        chat = ChatLedger()
+        chat.adapter = Mock()
+        chat.read_workers = Mock()
+        chat.auth = Mock()
+        chat.auth.redeem.return_value = SimpleNamespace(context={"agentIds": ["agent-1"], "leaseId": "lease"})
+        host = OpenClawPlatformHost({"instanceIdentify": "alpha", "bindingId": "generation",
+                                     "gatewayOrigin": "https://alpha.example"}, self.root, None)
+        host.config_path().parent.mkdir()
+        workspace = "/home/node/.openclaw/data/attached agent"
+        host.config_path().write_text(json.dumps({"agents": {"list": [
+            {"id": "native-1", "workspace": workspace},
+            {"id": "another", "workspace": "/home/node/.openclaw/other-workspace"}]}}))
+        host.connect = AsyncMock()
+        host.resolve_grant_agent = AsyncMock(return_value="agent-1")
+        pool = SimpleNamespace(engine="openclaw", host=host, acquire=AsyncMock(), release=AsyncMock(),
+                               runtime_service=AsyncMock(return_value=chat))
+        pools = SimpleNamespace(select=Mock(return_value=pool), admits=Mock(return_value=True))
+        async with host_installation_session(pools, self.store, instance="alpha", generation="generation",
+                                            native_agent_id="native-1", agent_binding="binding-1") as dispatcher:
+            await dispatcher.tick("alpha", "setup-1", self.inputs)
+        message, = chat.messages
+        for expected in ("instanceIdentify: alpha", workspace, "installation_env.py", "Docker socket", "systemctl",
+                         "/tmp/nginx/fallback-nginx.conf", "Chromium",
+                         "install.md", "agent-install --if-needed --installation-id setup-1 --agent native-1",
+                         "official", "deepseek-v4-flash", "401", "its own model client", "OpenClaw",
+                         "${VAR}", "SecretRef", "command -v node",
+                         "nginx", "https://alpha.dola.site/ball-game/"):
+            self.assertIn(expected, message)
+        self.assertNotIn(str(self.root), message)
+        self.assertNotIn("other-workspace", message)
+        self.assertIn("installation_tools.py mount", message)
+        self.assertIn("Never replace the server's default location", message)
+        for stage in ("inspect", "check-change", "verify"):
+            scoped = f"installation_tools.py {stage} --instance alpha --installation setup-1 --agent native-1 --prefix /ball-game/"
+            self.assertEqual(message.count(scoped), 1)
+        self.assertNotIn("--nonce", message)
+        self.assertNotIn("cmp ", message)
+
+    def test_website_acceptance_uses_literal_nested_urls_for_anonymous_checks(self):
+        from agent_manage.core.installation_prompt import installation_prompt
+        page = "https://alpha.dola.site/apps/game/"
+        for attempt in (0, 1):
+            message = installation_prompt("alpha", "setup-1", "native-1", ["install.sh"],
+                                          repair_after=attempt, public_path="/apps/game")
+            self.assertIn(page, message)
+            self.assertNotIn("PROOF=", message)
+            self.assertIn("Path=/apps/game/", message)
+            self.assertIn("Set-Cookie", message)
+            self.assertIn("without cookies or redirects", message)
+            self.assertNotIn("cmp ", message)
+            self.assertIn("private health path", message)
+            self.assertIn("before the first managed hook", message)
+            self.assertIn("relative to the public prefix", message)
+            self.assertNotIn("ziwei", message)
+            self.assertNotIn("https://alpha.dola.site/installation-", message)
+
+    async def test_docs_only_and_script_only_instructions_do_not_create_extra_deliverables(self):
+        for index, inputs in enumerate((["install.md"], ["install.sh"])):
+            job = f"single-{index}"
+            self.store.accept("alpha", job, job, "b" * 64)
+            chat = ChatLedger()
+            dispatcher = InstallationDispatcher(self.store, chat, self.lease, "alpha", "agent-1", job)
+            await dispatcher.tick("alpha", job, inputs)
+            message, = chat.messages
+            for absent in ("nginx", ".dola.site", "OpenClaw", "PROOF=", "Set-Cookie"):
+                self.assertNotIn(absent, message)
+            self.assertIn("Only if the application requires a model", message)
+            self.assertEqual("agent-install --if-needed" in message, inputs == ["install.sh"])
+            self.assertEqual("--resume-after" in message, inputs == ["install.sh"])
+
     async def test_post_turn_repair_survives_restart_without_a_second_thread_or_duplicate_run(self):
         from contextlib import asynccontextmanager
         import json
@@ -111,10 +185,51 @@ class InstallationDispatcherTests(unittest.IsolatedAsyncioTestCase):
             row = self.store.get("alpha", "repair")
             self.assertEqual((row["phase"], row["thread_id"], row["run_id"]), ("running", "thread-1", "run-1"))
             self.assertEqual(chat.run_submissions, 1)
+            message, = chat.messages
+            self.assertIn("--resume-after 1", message)
+            self.assertIn("--blocked-after 1", message)
+            self.assertNotIn("python3 /opt/unitag-agent-manager/current/scripts/agentctl.py agent-install "
+                             "--if-needed --installation-id repair --agent main", message.splitlines())
             self.assertFalse(any(method == "threads.create" for method, _ in chat.operations))
             self.store.advance("alpha", "repair", "running", "verifying")
             await run_installation_batch(self.store, pools, None)
             self.assertEqual(self.store.get("alpha", "repair")["error_code"], "INSTALL_REPAIR_NO_PROGRESS")
+
+    async def test_unstarted_hook_continues_once_after_confirmed_run(self):
+        from agent_manage.host_installation_worker import _hook_not_started
+        config = self.root / "openclaw.json"
+        config.write_text("{}")
+        hook = self.root / "agent-manage/hooks/main.json"
+        hook.parent.mkdir(parents=True)
+        pools = Mock()
+        pools.select.return_value.host.config_path.return_value = config
+        row = dict(instance_id="alpha", generation="gen", native_agent_id="main", installation_id="missing")
+        async def unstarted():
+            return await _hook_not_started(pools, row)
+        hook.write_text("bad")
+        self.assertFalse(await unstarted())
+        hook.unlink()
+        hook.with_suffix(".lock").touch()
+        self.assertFalse(await unstarted())
+        hook.with_suffix(".lock").unlink()
+        self.assertTrue(await unstarted())
+        self.store.accept("alpha", "missing", "fixer", "c"*64)
+        self.store.advance("alpha","missing","waitingForRuntime","dispatching",thread_id="thread-1")
+        self.store.advance("alpha","missing","dispatching","running",run_id="original")
+        chat = ChatLedger()
+        dispatcher = InstallationDispatcher(self.store,chat,self.lease,"alpha","agent-1","fixer","main")
+        completed = dict(runId="original",threadId="thread-1",status="completed",observation="known")
+        with patch.object(dispatcher,"_call",AsyncMock(return_value=completed)):
+            result = await dispatcher.tick("alpha","missing",self.inputs,hook_not_started=unstarted)
+        self.assertEqual(result["phase"],"repairPending")
+        await dispatcher.tick("alpha","missing",self.inputs)
+        self.assertEqual(chat.run_submissions,1)
+        self.assertIn("No managed hook receipt",chat.messages[0])
+        self.assertNotIn("--resume-after -1",chat.messages[0])
+        self.store.advance("alpha","missing","dispatching","running",run_id="next")
+        with patch.object(dispatcher,"_call",AsyncMock(return_value={**completed,"runId":"next"})):
+            result = await dispatcher.tick("alpha","missing",self.inputs,hook_not_started=unstarted)
+        self.assertEqual(result["error_code"],"INSTALL_HOOK_NOT_STARTED")
 
     async def test_docs_only_requires_known_completed_matching_run(self):
         self.store.accept("alpha", "docs", "docs-binding", "c" * 64)
@@ -186,7 +301,7 @@ class InstallationDispatcherTests(unittest.IsolatedAsyncioTestCase):
         service = Service(self.root / "work-ledger")
         self.addAsyncCleanup(service.close)
         service.adapters["alpha"] = Native()
-        host = SimpleNamespace(verify_grant=AsyncMock(), connect=AsyncMock(), config_path=lambda: config,
+        host = SimpleNamespace(verify_grant=AsyncMock(return_value=None), connect=AsyncMock(), config_path=lambda: config,
                                resolve_grant_agent=AsyncMock(return_value="agent-1"))
         pool = SimpleNamespace(engine="openclaw", host=host, acquire=AsyncMock(), release=AsyncMock(),
                                runtime_service=AsyncMock(return_value=service))
@@ -275,7 +390,7 @@ class InstallationDispatcherTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(service.close)
         native = NativeFixture()
         service.adapters["alpha"] = native
-        host = SimpleNamespace(verify_grant=AsyncMock(), connect=AsyncMock(),
+        host = SimpleNamespace(verify_grant=AsyncMock(return_value=None), connect=AsyncMock(),
                                resolve_grant_agent=AsyncMock(return_value="agent-1"))
         pool = SimpleNamespace(engine="openclaw", host=host, acquire=AsyncMock(), release=AsyncMock(),
                                runtime_service=AsyncMock(return_value=service))

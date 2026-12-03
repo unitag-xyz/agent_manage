@@ -1,7 +1,9 @@
 """Host-owned Chat session for an installation, independent of browser connections."""
 
 from contextlib import asynccontextmanager
+from functools import partial
 
+from .adapters.openclaw.platform_host import installation_runtime_hint
 from .core.errors import APIError
 from .core.installation_dispatch import InstallationDispatcher
 from .platform_exchange import PlatformChatGrant
@@ -24,7 +26,7 @@ async def host_installation_session(pools, installations, *, instance, generatio
         target = PlatformChatGrant("host-installer", "host-installer", instance, instance, generation,
                                    agent_binding, native_agent_id, agent_binding, _ACTIONS, 0,
                                    instance_chat=True)
-        await pool.host.verify_grant(target)
+        workspace = await pool.host.verify_grant(target)
         agent_id = await pool.host.resolve_grant_agent(adapter, service.read_workers, target)
         await pool.host.connect(adapter)
         if not pools.admits(instance, generation):
@@ -34,7 +36,8 @@ async def host_installation_session(pools, installations, *, instance, generatio
             runtime_ids=[instance], agent_ids=[agent_id], actions=target.actions)
         lease = service.auth.redeem(ticket)
         try:
-            yield InstallationDispatcher(installations, service, lease, instance, agent_id, agent_binding, native_agent_id)
+            yield InstallationDispatcher(installations, service, lease, instance, agent_id, agent_binding,
+                                         native_agent_id, runtime_hint=partial(installation_runtime_hint, workspace=workspace))
         finally:
             service.auth.revoke(lease.context["leaseId"])
     finally:

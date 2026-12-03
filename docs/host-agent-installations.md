@@ -11,8 +11,10 @@ before it can run legacy hooks. Prebuilt configure without a ZIP is unchanged.
 In the ZIP root's `template.yaml`, `publicPath` names the expected website path,
 for example `/ball-game/`. An explicit path takes precedence. A website template
 may set `hasWebsite: true` instead and use its path-safe template `id` as the
-default, for example `/ziwei-doushu-agent/`. Without either declaration, the
-installation is not treated as website delivery. Website templates must support
+default, for example `/ziwei-doushu-agent/`. Without either declaration, only a
+version 1 `runtime-manifest.json` with the exact `packageType`
+`agent-with-website-source` opts in. A web directory alone does not opt in.
+Website templates must support
 mounting under the selected path, including assets and API requests. The
 installation instruction tells the Agent to configure Nginx and validate the
 mount without replacing unrelated routes; setting a path in YAML does not
@@ -49,12 +51,116 @@ per installation. Ambiguous run submission is not automatically repeated.
 For an instruction-only package (only `install.md`, no website), a known
 successful terminal result for the exact installation thread and run completes
 setup. Assistant text, unknown outcomes and unrelated runs do not count.
-For a website job the scheduler records the
-canonical page digest before dispatch, then verifies a per-installation marker
-and the delivered page digest over HTTPS. An unchanged page, a redirect or
-unavailable evidence never registers a ready website. Script jobs also require
+For a website job the scheduler compares the public page with the pre-install
+baseline. It requires a nonempty HTML response without redirects and a source
+for that assigned prefix: either the managed proxy block for that workspace and
+Agent, or a static index whose bytes match the response. There is no public
+proof file. Unchanged content or an unrecognized route is not registered.
+Script jobs also require
 the scoped lifecycle receipt: the install script and any subsequent start script
 must both succeed.
+
+### Website origins and aliases
+
+Browser asset, fetch and redirect URLs stay on the current website hostname.
+CORS, when required for an actual cross-origin integration, belongs at Edge.
+Keep application CSRF protection: compare the unchanged browser Origin with
+the current request's target origin, not a hostname baked into the installation.
+Only use proxy target metadata on a request authenticated by the application's
+trusted proxy mechanism. Do not allow sibling domains to submit cross-origin writes.
+
+Edge owns website alias resolution and overwrites incoming forwarding headers.
+For Host website routes, configure `GatewayListener:TrustedWebsiteEdgeAddresses`
+with the exact TCP peer IPs dedicated to Edge traffic; never list a shared or
+untrusted intermediary. An empty list disables this new authority forwarding.
+Gateway sets the private Nginx request's Host to the validated HTTPS website
+authority. Keep the container ingress private to the trusted forwarding path.
+The generated Nginx mount uses that Host as the application-facing forwarded
+host and never copies an incoming X-Forwarded-Host. The upstream app's private
+Host and the scoped cookie policy remain unchanged. Chat and control do not
+use the new website authority policy.
+
+### What the installation Agent receives
+
+The first turn identifies the instance, native Agent and the actual installation
+inputs. For a script it gives the exact managed hook command. The Agent should
+inspect only enough to make the hook safe, then run it rather than substitute
+a development server or a full test suite. A repair turn names the existing
+attempt and gives the resume and blocked commands for that same installation.
+Only website deliveries get a canonical public URL. Exercise that prefix from a
+fresh anonymous client without following redirects. Before finishing
+the run, the Agent is instructed to fix the assigned route and repeat the check
+if needed, without rerunning an already successful hook. For apps with login,
+it must also verify the actual session cookie path and that protected APIs still
+require login. These are Agent-side instructions, not a new verifier retry job.
+For a root-native web service the public prefix is an ingress concern. The
+prompt recommends preserving its loopback port, health endpoint, identity
+checks and normal startup; changing the proxy generator only for the assigned
+location; and resolving browser URLs against the public prefix. A local service
+failure and a public route failure should be diagnosed separately. This guidance
+does not guarantee an uninterrupted root site or replace the independent checks.
+
+For packages that **require an application LLM**, the current installation
+policy names Dola AIGateway provider `official` and model `deepseek-v4-flash`.
+It does not select the install chat's model or change instance defaults. The
+Agent finds the application's private configuration mechanism and checks a small
+real reply using the persisted settings the application consumes. If a package
+would import the install chat's defaults, provide its explicit private settings
+input before the first managed hook. A missing provider,
+model or usable credential is a blocker, not permission to try other accounts.
+No key is embedded in the message. Packages without an LLM skip this step.
+OpenClaw-specific hints cover the instance config and credential references;
+they are not a claim of DSH installation support. These instructions guide
+the Agent: lifecycle receipts and public website verification remain independent,
+and a model reply is not a new scheduler state or a platform-attested result.
+
+On OpenClaw Hosts the message includes the instance identify and the exact
+container-side workspace obtained while checking the grant, **not** a Host mount
+or a guarantee that the directory is writable. From that workspace the Agent runs
+`python3 -IB /opt/unitag-agent-manager/current/scripts/installation_tools.py`
+with the stage and scope arguments supplied in its install message. On older images
+without the bundled checks, `scripts/installation_env.py` provides environment facts
+if present. The inspect JSON shows effective UID, cwd/write access, Node/nginx paths,
+the recognized nginx master config and observable TCP listener ports, and a
+Chrome/Chromium executable from PATH, standard locations or Playwright caches.
+It does not start a browser, reload nginx or read credentials. Null means
+unobserved (or no match in the probed locations), not absent. Do not guess a
+listening port from the image default. A fallback config is not an edit target.
+The instructions limit edits to the bound app and assigned site, prohibit host
+administration and global installs, and do not change underlying OS permissions.
+
+For the single-service pilot, the Host handoff records the bound Agent workspace
+and package prefix. The installation turn keeps package start, health, login
+and model configuration, but must separate out legacy writes to the shared
+ingress in both install and start. If that cannot be done safely, stop.
+After a completed matching hook, use the scoped `mount` command with a
+one-segment prefix, the actual workspace-owned IPv4
+loopback listener port. Select `--no-proxy-token` explicitly, or provide
+`--token-header X-<name>-Proxy-Token --token-file relative/private-file`
+when the backend checks a private hop credential. Never pass its value on argv.
+Only the assigned literal routes are generated. The helper
+compares the inspect baseline, checks for collisions, tests a candidate before
+atomic replacement, and restores the previous config if reload signaling fails.
+Multi-upstream, WebSocket upgrades and general nginx directives are unsupported.
+Checks and locks protect cooperating installers, not arbitrary programs running
+as the same Unix user. Reload signaling is not delivery proof: exercise a real
+browser action and recheck the original sites before accepting delivery.
+
+| Stage | Observations and limits |
+| --- | --- |
+| `inspect` before changing anything | One bounded workspace scan lists entry points and likely source locations, not source lines or secret values. For a site, remember a fingerprint of the active persistent nginx config outside the literal assigned locations, plus the public root and up to three explicitly named neighbours. The first snapshot is reused for that instance/job/Agent/workspace in private temporary storage. `--existing-only` never creates a missing baseline on repair. |
+| `check-change` before applying edits | Combine repeated `--syntax FILE` (shell/JS, parse only) with an optional full workspace-relative nginx `--candidate FILE`. Outside-scope structural differences fail. Unsupported layouts or an unavailable baseline cannot pass this comparison. This is not a deployment sandbox, an nginx syntax test, or proof that directives inside a permitted location are safe. |
+| `verify` after startup | Report the scoped hook receipt and, for websites, anonymous page, up to six script/stylesheet references, and guard comparisons. Optional `--local-port N --health /path` and `--protected relative/path` use package-specific endpoints. No credentials, redirects, state changes or model calls. Third-party assets, login/cookie behaviour and application model output are not attested. |
+
+Commands emit JSON. Exit 2 means invalid/unreadable inputs; exit 1 means an
+observed failure (or a requested syntax/scope comparison could not pass).
+Exit 0 is not installation success: inspect returns observations, and verify
+may still contain `unknown`. Missing baselines and untested checks stay unknown.
+The Host still independently checks the actual receipt and public website;
+neither a local snapshot nor model output marks an installation complete.
+If a browser client takes its prefix from HTML metadata, pass
+`--client-base-meta NAME` to verify the named tag in the delivered HTML.
+Neither this nor the page probe substitutes for testing a browser interaction.
 
 ### Script repair in Chat2
 
@@ -75,6 +181,10 @@ thread, inspect what actually changed, and repair the cause before continuing:
   dispatch a diagnostic turn in the same thread. The order and installation ID
   stay the same; the current `runId` can change. The new turn uses a stable
   operation key. It is not a second purchase or a fresh installation.
+- If the first run completed with a known outcome but left neither a hook receipt
+  nor an execution lock, the Host can send one continuation in that thread. A
+  second confirmed completion without starting the hook stops with
+  `INSTALL_HOOK_NOT_STARTED`; an inaccessible or ambiguous state is not replayed.
 - If a diagnostic turn leaves the same failed attempt, or reproduces an error
   already sent for diagnosis (same hook, script digest, exit code and diagnostic
   tail), setup stops with `INSTALL_REPAIR_NO_PROGRESS`. Distinct errors may
@@ -113,3 +223,14 @@ thread, subscribe and fetch history; do not call `runs.create` to resume.
 Remaining acceptance gates include full provisioning-to-browser testing
 and upgrade/rollback testing. Do not enable in production on the basis of
 component tests.
+
+### Measuring local installation trials
+
+Use a newly created container and empty state volume for each paid trial. Only the
+pinned image, read-only dependencies, original ZIP and harness may be shared.
+Record outgoing inference attempts by caller (installation Agent vs application),
+HTTP failures, usage coverage, prompt/cache/completion/total tokens and the
+effective price schedule. Do not count SSE chunks, local budget refusals or tool
+calls as additional model calls. Missing usage is unknown, not zero. Report model
+cost estimates separately from settled charges; exclude any independent post-run
+application test from the installation Agent's own count.
