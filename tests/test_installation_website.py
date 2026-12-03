@@ -1,4 +1,7 @@
 import hashlib
+import http.client
+import io
+import json
 import os
 import shutil
 import socket
@@ -10,17 +13,44 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
+from contextlib import asynccontextmanager
 
 from agent_manage.core.agent_installations import InstallationStore
 from agent_manage.core.instance_profiles import InstanceProfileStore
+from agent_manage.host_website_probe import serve_probe
 
 try:
-    from aiohttp import ClientSession, web
-    from aiohttp.test_utils import TestServer
+    from aiohttp import web
     from agent_manage.host_installation_worker import run_installation_batch
-    from agent_manage.installation_website import verify_installation_website, website_baseline, website_url
+    from agent_manage.installation_website import HostWebsiteProbe, verify_installation_website, website_baseline, website_url
 except ModuleNotFoundError:
     web = None
+
+
+@asynccontextmanager
+async def unix_probe(root):
+    async def handle(reader, writer):
+        try:
+            line = await reader.readline()
+            destination = io.BytesIO()
+            await asyncio.to_thread(serve_probe, io.BytesIO(line), destination)
+            writer.write(destination.getvalue())
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    sock = str(root / "website.sock")
+    async with await asyncio.start_unix_server(handle, path=sock):
+        yield HostWebsiteProbe(sock)
+
+
+def mock_response(*, status=200, body=b"", mime="text/html", encoding="identity"):
+    response = Mock(status=status)
+    response.getheader.return_value = encoding
+    response.headers.get_content_type.return_value = mime
+    response.read.side_effect = lambda limit: body[:limit]
+    return response
 
 
 @unittest.skipUnless(web, "Requires the Manager server extra")
@@ -46,15 +76,20 @@ class InstallationWebsiteTests(unittest.IsolatedAsyncioTestCase):
                                     admits=lambda instance, gen: (instance, gen) == ("alpha", generation))
             site = root / "web"
             site.mkdir()
-            app = web.Application()
-            app.router.add_static("/game/", site)
+            connection = Mock()
+            def getresponse():
+                page = site / "index.html"
+                return mock_response(body=page.read_bytes()) if page.exists() else mock_response(status=404)
+            connection.getresponse.side_effect = getresponse
             def poll():
                 return InstallationStore(InstanceProfileStore(root)).get("alpha", "setup-1")
             try:
-                async with TestServer(app) as server, ClientSession() as client:
+                async with unix_probe(root) as client:
                     host.installation_site_source = Mock(return_value=None)
-                    with patch("agent_manage.installation_website.website_url", return_value=server.make_url("/game/index.html")):
-                        phases = [poll()["phase"]]
+                    phases = [poll()["phase"]]
+                    await run_installation_batch(store, pools, HostWebsiteProbe(str(root / "missing.sock")))
+                    self.assertEqual(poll()["phase"], "waitingForRuntime")
+                    with patch("agent_manage.host_website_probe.http.client.HTTPSConnection", return_value=connection):
                         for _ in range(10):
                             await run_installation_batch(store, pools, client)
                             phases.append(poll()["phase"])
@@ -77,13 +112,13 @@ class InstallationWebsiteTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(poll()["phase"], "installed")
                         self.assertEqual([s["installation_id"] for s in store.websites("alpha")], ["setup-1"])
                         self.assertEqual(native.native_submissions, 1)
+                        self.assertEqual({call.args[:2] for call in connection.request.call_args_list}, {("GET", "/game/")})
             finally:
                 await service.close()
 
     @unittest.skipUnless(os.environ.get("INSTALL_TEST_NATIVE_NGINX") and shutil.which("nginx") and shutil.which("openssl"),
                          "Requires the local native nginx acceptance image")
     async def test_native_nginx_requires_a_live_verified_delivery(self):
-        from aiohttp import TCPConnector
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "logs").mkdir()
@@ -102,10 +137,12 @@ class InstallationWebsiteTests(unittest.IsolatedAsyncioTestCase):
             proc = subprocess.Popen(["nginx", "-p", directory, "-c", str(root / "nginx.conf")],
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
-                url = f"https://127.0.0.1:{port}/game/"
                 ctx = ssl.create_default_context(cafile=str(root / "cert"))
-                async with ClientSession(connector=TCPConnector(ssl=ctx)) as client:
-                    with patch("agent_manage.installation_website.website_url", return_value=url):
+                https = http.client.HTTPSConnection
+                with patch("agent_manage.host_website_probe.http.client.HTTPSConnection",
+                           side_effect=lambda *_args, **kw: https("127.0.0.1", port, context=ctx, **kw)), patch(
+                           "agent_manage.host_website_probe._connect_public", socket.create_connection):
+                    async with unix_probe(root) as client:
                         (site / "index.html").write_bytes(b"old")
                         for _ in range(100):
                             baseline = await website_baseline(client, "alpha", "/game/")
@@ -121,28 +158,41 @@ class InstallationWebsiteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bound_route_needs_changed_html_without_redirect(self):
         self.assertEqual(website_url("alpha", "/ball-game"), "https://alpha.dola.site/ball-game/")
-        state = [200, "old", "text/html"]
-        requests = []
-        async def index(request):
-            requests.append(request.path)
-            return web.Response(status=state[0], text=state[1], content_type=state[2],
-                                headers={"Location": "/elsewhere"} if state[0] == 302 else {})
-        app = web.Application()
-        app.router.add_get("/{rest:.*}", index)
-        async with TestServer(app) as server, ClientSession() as client:
-            with patch("agent_manage.installation_website.website_url", return_value=server.make_url("/game/")):
+        state = [200, b"old", "text/html"]
+        connection = Mock()
+        connection.getresponse.side_effect = lambda: mock_response(status=state[0], body=state[1], mime=state[2])
+        with tempfile.TemporaryDirectory() as directory, patch(
+                "agent_manage.host_website_probe.http.client.HTTPSConnection", return_value=connection) as https:
+            async with unix_probe(Path(directory)) as client:
                 baseline = await website_baseline(client, "alpha", "/game/")
                 for status, body, mime, source, wanted in (
-                    (200, "old", "text/html", "managed-proxy", False),
-                    (200, "new", "text/html", None, False),
-                    (200, "new", "text/html", hashlib.sha256(b"other").hexdigest(), False),
-                    (302, "new", "text/html", "managed-proxy", False),
-                    (200, "new", "text/plain", "managed-proxy", False),
-                    (200, "", "text/html", "managed-proxy", False),
-                    (200, "new", "text/html", "managed-proxy", True)):
+                    (200, b"old", "text/html", "managed-proxy", False),
+                    (200, b"new", "text/html", None, False),
+                    (200, b"new", "text/html", hashlib.sha256(b"other").hexdigest(), False),
+                    (302, b"new", "text/html", "managed-proxy", False),
+                    (200, b"new", "text/plain", "managed-proxy", False),
+                    (200, b"", "text/html", "managed-proxy", False),
+                    (200, b"new", "text/html", "managed-proxy", True)):
                     state[:] = status, body, mime
                     self.assertEqual(await verify_installation_website(client, "alpha", "/game/", source, baseline), wanted)
-                self.assertEqual(set(requests), {"/game/"})
+                self.assertIsNone(await website_baseline(client, "evil.example", "/game/"))
+                self.assertIsNone(await website_baseline(client, "alpha", "/../"))
+                self.assertEqual({call.args for call in https.call_args_list}, {("alpha.dola.site",)})
+                self.assertEqual({call.args[:2] for call in connection.request.call_args_list}, {("GET", "/game/")})
+                self.assertEqual(connection.request.call_count, 7)
+
+    def test_probe_rejects_oversized_requests_and_private_addresses(self):
+        from agent_manage.host_website_probe import _connect_public
+        output = io.BytesIO()
+        with patch("agent_manage.host_website_probe.http.client.HTTPSConnection") as https:
+            serve_probe(io.BytesIO(b"x" * 1024 + b"\n"), output)
+            https.assert_not_called()
+        self.assertEqual(json.loads(output.getvalue()), {"fingerprint": None})
+        with patch("socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 0, "",
+                                                        ("127.0.0.1", 443))]), patch("socket.socket") as connect:
+            with self.assertRaisesRegex(OSError, "no reachable public address"):
+                _connect_public(("alpha.dola.site", 443), 4)
+            connect.assert_not_called()
 
     async def test_worker_does_not_register_failed_proof_and_rechecks_container_generation(self):
         with tempfile.TemporaryDirectory() as temp:

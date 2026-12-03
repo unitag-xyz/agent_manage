@@ -107,6 +107,21 @@ An incomplete or inconsistent roster aborts the operation.
 The existing delete command is restricted to the original canonical
 attachment layout; it does not automatically delete relocated workspaces.
 
+### Host website probe
+
+Keep the shared Manager's `PrivateNetwork=yes`. Install the two systemd units
+under `tools/host-website-probe/` on each Host that runs website installations,
+reload systemd and enable/start `unitag-chat-website-probe.socket`. The socket
+uses the standard shared Manager UID 1000; adapt its owner if the Host uses a
+different Manager UID. Deploy a Manager release containing the probe script
+before probing or resuming website orders.
+
+The Host worker makes one HTTPS GET to the canonical instance website and
+only returns a digest or an absent baseline. It never follows redirects or
+connects to private addresses. The Manager still requires a changed page,
+verified local delivery, the same container generation and the original setup
+record. A missing probe is retried in that record without creating another run.
+
 The normal `add-agent` request is unchanged. The platform retry dispatcher must
 explicitly opt in and provide the pinned digest; deploying the Manager alone
 does not change the behavior of old retry requests.

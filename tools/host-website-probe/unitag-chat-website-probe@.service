@@ -1,0 +1,16 @@
+[Unit]
+Description=Probe one public installation website
+
+[Service]
+ExecStart=/usr/bin/python3 -IB /opt/unitag-agent-manager/current/scripts/host_website_probe.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+RuntimeMaxSec=7

@@ -5,11 +5,9 @@ import logging
 import json
 import re
 
-from aiohttp import ClientSession, ClientTimeout
-
 from .core.errors import APIError
 from .host_installation_session import host_installation_session
-from .installation_website import verify_installation_website, website_baseline
+from .installation_website import HostWebsiteProbe, verify_installation_website, website_baseline
 from .path_io import read_without_links
 
 
@@ -59,7 +57,7 @@ def _repair_attempt(data):
     return None
 
 
-async def run_installation_batch(store, pools, http):
+async def run_installation_batch(store, pools, probe):
     rows = await asyncio.to_thread(store.dispatchable, 4)
 
     async def tick(row):
@@ -89,13 +87,13 @@ async def run_installation_batch(store, pools, http):
                             return
                     host = pools.select(instance, row["generation"]).host
                     source = await asyncio.to_thread(host.installation_site_source, row["native_agent_id"], path)
-                    if (await verify_installation_website(http, instance, path, source, baseline)
+                    if (await verify_installation_website(probe, instance, path, source, baseline)
                             and pools.admits(instance, row["generation"])):
                         await asyncio.to_thread(store.advance, instance, installation, "verifying",
                                                 "installed", website_verified=True, expected_repair=row["repair_after"])
                     return
                 if path and row["phase"] == "waitingForRuntime" and baseline is None:
-                    baseline = await website_baseline(http, instance, path)
+                    baseline = await website_baseline(probe, instance, path)
                     if baseline is None:
                         return
                     await asyncio.to_thread(store.record_website_baseline, instance, installation, baseline)
@@ -120,12 +118,12 @@ async def run_installation_batch(store, pools, http):
 
 
 async def run_host_installations(store, pools):
-    async with ClientSession(timeout=ClientTimeout(total=5), auto_decompress=False, trust_env=False) as http:
-        while True:
-            try:
-                await run_installation_batch(store(), pools, http)
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:
-                LOG.warning("Installation scheduler iteration failed: %s", type(error).__name__)
-            await asyncio.sleep(2)
+    probe = HostWebsiteProbe()
+    while True:
+        try:
+            await run_installation_batch(store(), pools, probe)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            LOG.warning("Installation scheduler iteration failed: %s", type(error).__name__)
+        await asyncio.sleep(2)

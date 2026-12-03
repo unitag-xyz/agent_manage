@@ -1,0 +1,14 @@
+[Unit]
+Description=Private Manager installation website probe
+
+[Socket]
+ListenStream=/run/unitag-chat/website-probe.sock
+SocketUser=1000
+SocketGroup=unitag-gateway
+SocketMode=0600
+Accept=yes
+MaxConnections=8
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

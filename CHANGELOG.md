@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 1.0.024 - 2026-12-04
+
+- Run installation website probes on the Host through a private Unix socket.
+  Shared Managers remain network isolated and can resume existing installs.
+
 ## 1.0.023 - 2026-12-04
 
 - Resolve implicit OpenClaw workspaces from the native Agent roster before
