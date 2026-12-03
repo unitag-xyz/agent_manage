@@ -89,18 +89,20 @@ if required. Do not interpret the website authority header as peer authenticatio
 For an existing OpenClaw Agent, the explicit local reinstall path is
 `reinstall-agent --template-name NAME --agent-name AGENT --template-zip-sha256 SHA256`.
 It uses the Host-staged `NAME.zip` (or an explicit `--template-zip-url`) and
-verifies the digest before planning changes. A legacy untracked workspace may
-provide `--previous-template-zip FILE --previous-template-zip-sha256 SHA256` as
-its baseline. The baseline is not executed. A template conflict stops the
-reinstall before it writes files or runs hooks. This includes locally edited
-workspace Skills, even when the new ZIP drops the file. Ordinary refresh
-retains its existing Skill update policy.
+verifies the digest before planning changes. Explicit reinstall replaces
+same-path template files, including locally edited workspace Skills, without
+matching them against old ZIPs or saved fingerprints. Legacy
+`--previous-template-zip` options are accepted but ignored. Files absent
+from the new ZIP and protected user/runtime paths are not removed or replaced.
+Ordinary refresh retains its existing conflict and Skill policies.
 
-Unlike deletion, reinstall does not require an exclusive workspace. If two
-Agents share a directory, reinstall updates the target's template files in
-place, so both Agents see those changes. It does not change their workspace
-bindings. With Host handoff enabled, only the named Agent is returned for
-installation; the command does not run a local hook for either Agent.
+If Agent workspaces overlap, reinstall fills a fresh, exclusive workspace
+and only changes the named Agent's workspace binding. It does not copy files
+from the shared directory, change another Agent's binding, or delete native
+sessions. With Host handoff enabled, the command returns only the named
+Agent for installation and does not execute a local hook.
+The existing delete command is restricted to the original canonical
+attachment layout; it does not automatically delete relocated workspaces.
 
 The normal `add-agent` request is unchanged. The platform retry dispatcher must
 explicitly opt in and provide the pinned digest; deploying the Manager alone

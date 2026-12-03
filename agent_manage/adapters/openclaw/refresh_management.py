@@ -24,6 +24,7 @@ from .agent_hooks import HookError, run_hook
 from ...skill_permissions import prepare_shared_skill_path
 from ...models import RefreshAgentRequest
 from ...file_io import atomic_write_bytes as _atomic_bytes, fingerprint, write_private_json as _private_json
+from ...path_io import local_path
 from ...template_download import download_template_archive, replace_template_archive, validate_template_url
 from ...template_catalog import fetch_template_release
 from ...template_safety import validate_safe_name, validate_template_archive
@@ -54,6 +55,42 @@ def _safe_target(root: Path, relative: str) -> Path:
 
 
 class RefreshManagementMixin:
+    def _reinstall_workspace(self, name, workspace, config):
+        agents = config["agents"]
+        entries = agents.get("list", [])
+        default = agents.get("defaults", {}).get("workspace")
+        target = None
+        others = []
+        for entry in entries:
+            agent = entry.get("id") if isinstance(entry, dict) else None
+            if not isinstance(agent, str) or not agent:
+                raise ValueError("Cannot verify Agent workspace ownership")
+            value = entry.get("workspace") or default
+            if not isinstance(value, str) or not value or not Path(value).expanduser().is_absolute():
+                raise ValueError("Cannot verify Agent workspace ownership")
+            path = Path(value).expanduser()
+            if agent.lower() == name.lower():
+                if target is not None or agent != name or local_path(path) != workspace:
+                    raise ValueError("Reinstall Agent workspace is ambiguous or changed")
+                target = entry
+            else:
+                others.append(path.resolve())
+        if target is None:
+            if name != "main" or entries or not default or local_path(Path(default).expanduser()) != workspace:
+                raise ValueError("Cannot verify reinstall Agent binding")
+            return workspace, config
+        if not any(workspace.is_relative_to(other) or other.is_relative_to(workspace) for other in others):
+            return workspace, config
+
+        # Keep the shared tree intact. Do not copy another Agent's files into the new workspace.
+        private = local_path(self.config_path.parent / "data" / f"{name}-reinstall-{uuid.uuid4().hex}")
+        if private.exists() or any(private.is_relative_to(other) or other.is_relative_to(private)
+                                   for other in [workspace, *others]):
+            raise ValueError("Cannot allocate an exclusive reinstall workspace")
+        candidate = deepcopy(config)
+        candidate["agents"]["list"][entries.index(target)]["workspace"] = str(private)
+        return private, candidate
+
     def _latest_template_release(self, name, config):
         providers = config.get("models", {}).get("providers", {})
         restore = self._codex_read_state().get("restore") or {}
@@ -124,6 +161,10 @@ class RefreshManagementMixin:
             config_mode = stat.S_IMODE(self.config_path.stat().st_mode)
             config = self._load_config()
             candidate, models_result = (config, {"skipped": True}) if request.template_only else self._refresh_model_candidate(config)
+            isolated_workspace = False
+            if reinstall:
+                workspace, candidate = self._reinstall_workspace(name, workspace, config)
+                isolated_workspace = candidate is not config
             plan = []
             conflicts = []
             new_state = None
@@ -174,36 +215,15 @@ class RefreshManagementMixin:
                                                                                 destination=destination))
                 if template_error is None:
                     source, template_name = self._refresh_source(request, previous, stage, archive_override)
-                    planning_state = previous
                     if reinstall:
                         if previous and previous.get("template_name") != template_name:
                             raise ValueError("Reinstall template does not match the installed template")
-                        if not previous and reinstall["baseline_zip"]:
-                            old_stage = stage / "previous"
-                            old_stage.mkdir()
-                            old_request = RefreshAgentRequest(name, agent_zip=str(reinstall["baseline_zip"]),
-                                                               template_name=template_name, template_only=True)
-                            old_source, _ = self._refresh_source(old_request, {}, old_stage)
-                            self._check_reinstall_manifest(old_source, template_name)
-                            planning_state, _, _, _ = self._refresh_template_plan(
-                                name, workspace, old_source, template_name, {}, old_stage, False, reinstalling=True)
-                            # The previous ZIP supplies expected bytes, not a prior refresh's decisions.
-                            planning_state["pending_conflicts"] = {}
-                            for path, expected in planning_state["files"].items():
-                                live = fingerprint(_safe_target(workspace, path.removeprefix("workspace/")))
-                                if live is not None and live["sha256"] == expected["sha256"]:
-                                    expected["mode"] = live["mode"]
                         self._check_reinstall_manifest(source, template_name)
                     new_state, plan, conflicts, template_result = self._refresh_template_plan(
-                        name, workspace, source, template_name, planning_state, stage,
+                        name, workspace, source, template_name, previous, stage,
                         request.replace_modified, reinstalling=bool(reinstall),
                     )
                     if reinstall:
-                        if conflicts or template_result["local_overrides"]:
-                            paths = [item["path"] for item in conflicts] + template_result["local_overrides"]
-                            raise ValueError("REINSTALL_TEMPLATE_CONFLICT: package files conflict with the workspace; "
-                                             "use a verified previous ZIP or resolve local edits first: "
-                                             + ", ".join(Path(path).name for path in paths[:8]))
                         new_state["archive_sha256"] = reinstall["archive_sha256"]
                         template_result["archive_sha256"] = reinstall["archive_sha256"]
                     if target_version:
@@ -261,7 +281,7 @@ class RefreshManagementMixin:
             self._verify_refresh_unchanged(plan, original_config)
             metadata_changed = new_state is not None and any(
                 new_state.get(key) != previous.get(key)
-                for key in ("template_name", "version", "package_hash", "files", "pending_conflicts", "archive_sha256")
+                for key in ("workspace", "template_name", "version", "package_hash", "files", "pending_conflicts", "archive_sha256")
             )
             if not plan and candidate == config and not metadata_changed:
                 if request.restart:
@@ -301,6 +321,10 @@ class RefreshManagementMixin:
             created_dirs = []
             try:
                 self._verify_refresh_unchanged(plan, original_config)
+                if isolated_workspace:
+                    local_path(workspace.parent).mkdir(exist_ok=True, mode=0o700)
+                    local_path(workspace).mkdir(mode=0o700)
+                    created_dirs.append(workspace)
                 for item in plan:
                     target = item["target"]
                     _safe_target(item["root"], item["relative"])
@@ -331,7 +355,8 @@ class RefreshManagementMixin:
                         raise RuntimeError("Config changed during refresh; retry")
                     config_written = True
                     _private_json(self.config_path, candidate)
-                    self.runner.log("config: refreshed model catalog")
+                    self.runner.log("config: assigned exclusive reinstall workspace" if reinstall
+                                    else "config: refreshed model catalog")
                 if request.restart:
                     self._activate_refresh()
                     result.update(gateway_restarted=True, activation_verified=True, restart_required=False)
@@ -568,8 +593,8 @@ class RefreshManagementMixin:
                         frozen.write_text(new_text.rstrip() + "\n\n" + text[start:end + len(self.RUNTIME_POLICY_END)] + "\n")
             candidates[key] = frozen
             files[key] = fingerprint(frozen)
-        old_files = previous.get("files", {})
-        pending = previous.get("pending_conflicts", {})
+        old_files = {} if reinstalling else previous.get("files", {})
+        pending = {} if reinstalling else previous.get("pending_conflicts", {})
         next_pending = {}
         plan, conflicts, overrides = [], [], []
         for key in sorted(set(files) | set(old_files) | set(pending)):
@@ -589,7 +614,7 @@ class RefreshManagementMixin:
             if not template_skill and key not in pending and old is not None and old == after:
                 overrides.append(str(target))
                 continue
-            conflict = not template_skill and (
+            conflict = not reinstalling and not template_skill and (
                 key in pending or (old is None and before is not None) or (old is not None and before != old)
             )
             if conflict:

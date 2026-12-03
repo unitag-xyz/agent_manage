@@ -218,9 +218,9 @@ class InstanceManagerV2(
         name = validate_safe_name(agent_name, "agent_name")
         template = validate_safe_name(template_name, "template_name")
         digest = normalize_sha256(template_zip_sha256)
-        previous_zip, previous_digest = previous_template_zip, previous_template_zip_sha256
-        if not digest or bool(previous_zip) != bool(previous_digest):
-            raise ValueError("Reinstall requires the target ZIP SHA-256 and, if provided, both previous ZIP and SHA-256")
+        # Old callers may still pass baseline arguments. Reinstall only trusts the target ZIP.
+        if not digest:
+            raise ValueError("Reinstall requires the target ZIP SHA-256")
         with tempfile.TemporaryDirectory(prefix="agent-reinstall-") as temporary:
             root = Path(temporary)
             archive = root / "target.zip"
@@ -228,10 +228,6 @@ class InstanceManagerV2(
                 archive = download_template_archive(template_zip_url, archive, expected_sha256=digest)
             else:
                 self._snapshot_reinstall_zip(self.template_root / f"{template}.zip", archive, digest)
-            baseline = root / "previous.zip" if previous_zip else None
-            if baseline:
-                self._snapshot_reinstall_zip(previous_zip, baseline, previous_digest)
-
             def install(workspace, source, result):
                 if os.environ.get("UNITAG_HOST_INSTALL_HANDOFF") == "1":
                     result["installationHandoff"] = self._install_agent_hooks(
@@ -242,7 +238,7 @@ class InstanceManagerV2(
 
             return self.refresh_agent(
                 RefreshAgentRequest(name, agent_zip=str(archive), template_name=template, template_only=True),
-                reinstall={"archive_sha256": digest, "baseline_zip": baseline, "install": install})
+                reinstall={"archive_sha256": digest, "install": install})
 
     def _rollback_agent_provisions(self, steps, provisions) -> None:
         for item in reversed(provisions):

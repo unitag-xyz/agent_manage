@@ -145,20 +145,20 @@ class RefreshManagementTest(unittest.TestCase):
         self.assertEqual((self.workspace / "MEMORY.md").read_text(), "user memory\n")
         self.assertEqual(self.config_path.read_bytes(), original_config)
 
-    def test_reinstall_stops_before_hook_on_bad_hash_or_locally_modified_dependency(self):
-        old, old_hash, target_hash = self._reinstall_archives()
+    def test_reinstall_stops_before_hook_on_bad_hash(self):
+        self._reinstall_archives()
         (self.workspace / "scripts/setup.js").write_text("// user edit\n")
         with patch("agent_manage.adapters.openclaw.orchestrator.run_hook") as hook:
-            for digest, error in (("0" * 64, "SHA-256 mismatch"), (target_hash, "REINSTALL_TEMPLATE_CONFLICT")):
-                with self.assertRaisesRegex(ValueError, error):
-                    self.manager.reinstall_agent(agent_name="demo", template_name="demo", template_zip_sha256=digest,
-                                           previous_template_zip=str(old), previous_template_zip_sha256=old_hash)
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                self.manager.reinstall_agent(agent_name="demo", template_name="demo", template_zip_sha256="0" * 64)
             hook.assert_not_called()
         self.assertIn("# old", (self.workspace / "install.sh").read_text())
         self.assertEqual((self.workspace / "scripts/setup.js").read_text(), "// user edit\n")
 
     def test_host_reinstall_hands_off_without_running_local_hook(self):
         old, old_hash, target_hash = self._reinstall_archives()
+        old.unlink()
+        (self.workspace / "install.sh").write_text("#!/bin/sh\n# local edit\n")
         with patch.dict(os.environ, {"UNITAG_HOST_INSTALL_HANDOFF": "1", "UNITAG_AGENT_HOOKS_DEFER": "0"}), patch(
                 "agent_manage.adapters.openclaw.orchestrator.run_hook") as hook:
             result = self.manager.reinstall_agent(agent_name="demo", template_name="demo", template_zip_sha256=target_hash,
@@ -167,7 +167,7 @@ class RefreshManagementTest(unittest.TestCase):
         self.assertEqual(result["installationHandoff"],
                          [{"agent_name": "demo", "inputs": ["install.sh"], "state": "awaitingHost"}])
 
-    def test_reinstall_does_not_replace_or_remove_a_locally_edited_skill(self):
+    def test_reinstall_overwrites_same_name_skill_but_keeps_files_not_in_new_zip(self):
         old, _, _ = self._reinstall_archives()
         target = self.root / "cache/demo.zip"
         with zipfile.ZipFile(old, "a") as archive:
@@ -179,33 +179,56 @@ class RefreshManagementTest(unittest.TestCase):
             file = self.workspace / "skills" / name / "SKILL.md"
             file.parent.mkdir(parents=True)
             file.write_text("local")
-        with patch("agent_manage.adapters.openclaw.orchestrator.run_hook") as hook:
-            with self.assertRaisesRegex(ValueError, "REINSTALL_TEMPLATE_CONFLICT"):
-                self.manager.reinstall_agent(agent_name="demo", template_name="demo",
-                    template_zip_sha256=hashlib.sha256(target.read_bytes()).hexdigest(),
-                    previous_template_zip=str(old), previous_template_zip_sha256=hashlib.sha256(old.read_bytes()).hexdigest())
-            hook.assert_not_called()
-        self.assertIn("# old", (self.workspace / "install.sh").read_text())
-        for name in ("changed", "removed"):
-            self.assertEqual((self.workspace / "skills" / name / "SKILL.md").read_text(), "local")
+        with patch("agent_manage.adapters.openclaw.orchestrator.run_hook", return_value={"ok": True}):
+            self.manager.reinstall_agent(agent_name="demo", template_name="demo",
+                template_zip_sha256=hashlib.sha256(target.read_bytes()).hexdigest())
+        self.assertIn("# new", (self.workspace / "install.sh").read_text())
+        self.assertEqual((self.workspace / "skills/changed/SKILL.md").read_text(), "upgrade")
+        self.assertEqual((self.workspace / "skills/removed/SKILL.md").read_text(), "local")
 
-    def test_host_reinstall_allows_shared_workspace_but_only_hands_off_target(self):
+    def test_host_reinstall_isolates_shared_workspace_and_only_hands_off_target(self):
         self.config["agents"]["list"].append({"id": "peer", "workspace": str(self.workspace)})
         self.config_path.write_text(json.dumps(self.config))
-        original_config = self.config_path.read_bytes()
         peer_file = self.workspace / "peer-notes.txt"
         peer_file.write_text("keep")
-        old, old_hash, target_hash = self._reinstall_archives()
+        _, _, target_hash = self._reinstall_archives()
         with patch.dict(os.environ, {"UNITAG_HOST_INSTALL_HANDOFF": "1", "UNITAG_AGENT_HOOKS_DEFER": "0"}):
             result = self.manager.reinstall_agent(
-                agent_name="demo", template_name="demo", template_zip_sha256=target_hash,
-                previous_template_zip=str(old), previous_template_zip_sha256=old_hash)
+                agent_name="demo", template_name="demo", template_zip_sha256=target_hash)
         self.assertEqual(result["installationHandoff"],
                          [{"agent_name": "demo", "inputs": ["install.sh"], "state": "awaitingHost"}])
         peer_workspace = self.manager._skill_agent_workspace("peer")
-        self.assertIn("# new", (peer_workspace / "install.sh").read_text())
+        self.assertEqual(peer_workspace, self.workspace)
+        self.assertIn("# old", (peer_workspace / "install.sh").read_text())
+        private = self.manager._skill_agent_workspace("demo")
+        self.assertNotEqual(private, peer_workspace)
+        self.assertEqual(str(private), self.state()["workspace"])
+        self.assertIn("# new", (private / "install.sh").read_text())
+        self.assertFalse((private / "peer-notes.txt").exists())
         self.assertEqual(peer_file.read_text(), "keep")
-        self.assertEqual(self.config_path.read_bytes(), original_config)
+        self.config["agents"]["list"][0]["workspace"] = str(private)
+        self.assertEqual(json.loads(self.config_path.read_bytes()), self.config)
+
+    def test_reinstall_rejects_workspace_symlink_before_overwriting(self):
+        _, _, digest = self._reinstall_archives()
+        alias = self.root / "alias"
+        alias.symlink_to(self.workspace, target_is_directory=True)
+        self.config["agents"]["list"][0]["workspace"] = str(alias)
+        self.config_path.write_text(json.dumps(self.config))
+        with self.assertRaisesRegex(ValueError, "paths must not contain links"):
+            self.manager.reinstall_agent(agent_name="demo", template_name="demo", template_zip_sha256=digest)
+        self.assertIn("# old", (self.workspace / "install.sh").read_text())
+
+    def test_isolated_reinstall_keeps_existing_binding_when_validation_fails(self):
+        _, _, digest = self._reinstall_archives()
+        self.config["agents"]["list"].append({"id": "peer", "workspace": str(self.workspace)})
+        self.config_path.write_text(json.dumps(self.config))
+        self.runner.fail_validate = True
+        with self.assertRaisesRegex(RuntimeError, "invalid config"):
+            self.manager.reinstall_agent(agent_name="demo", template_name="demo", template_zip_sha256=digest)
+        self.assertEqual(json.loads(self.config_path.read_bytes()), self.config)
+        self.assertFalse((self.config_path.parent / "data").exists())
+        self.assertIn("# old", (self.workspace / "install.sh").read_text())
 
     def test_remote_refresh_validates_then_caches_and_runs_new_package(self):
         from unittest.mock import MagicMock

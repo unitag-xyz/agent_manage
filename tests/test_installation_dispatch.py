@@ -83,6 +83,55 @@ class InstallationDispatcherTests(unittest.IsolatedAsyncioTestCase):
     def dispatcher(self, chat):
         return InstallationDispatcher(self.store, chat, self.lease, "alpha", "agent-1", "binding-1")
 
+    async def test_reinstall_handoff_starts_chat_setup_after_overwriting_legacy_files(self):
+        import asyncio
+        import hashlib
+        import json
+        import os
+        import zipfile
+        from agent_manage.adapters.openclaw.orchestrator import InstanceManagerV2
+
+        workspace = self.root / "legacy-workspace"
+        workspace.mkdir()
+        (workspace / "install.sh").write_text("#!/bin/sh\nexit 99\n")
+        config = self.root / "openclaw.json"
+        config.write_text(json.dumps({"agents": {"list": [{"id": "demo", "workspace": str(workspace)}]}}))
+        archive = self.root / "demo.zip"
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr("template.yaml", "id: demo\nversion: 0.1.4\n")
+            bundle.writestr("install.md", "Run the managed install hook.")
+            bundle.writestr("install.sh", "#!/bin/sh\nexit 0\n")
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        runner = Mock(openclaw_bin="openclaw", dry_run=False)
+        manager = InstanceManagerV2(runner, config_path=str(config), template_root=str(self.root))
+        with patch.dict(os.environ, {"UNITAG_HOST_INSTALL_HANDOFF": "1", "UNITAG_AGENT_HOOKS_DEFER": "0"}):
+            receipt, = manager.reinstall_agent(agent_name="demo", template_name="demo",
+                template_zip_sha256=digest)["installationHandoff"]
+        self.assertEqual(receipt, {"agent_name": "demo", "inputs": ["install.md", "install.sh"], "state": "awaitingHost"})
+        self.assertEqual((workspace / "install.sh").read_text(), "#!/bin/sh\nexit 0\n")
+
+        binding = "reinstall-binding"
+        self.store.accept("alpha", "reinstall", binding, digest, dispatch=("e" * 64, receipt["agent_name"], receipt["inputs"]))
+        chat = Service(self.root / "reinstall-chat")
+        self.addAsyncCleanup(chat.close)
+        native = NativeFixture()
+        chat.adapters["alpha"] = native
+        host = SimpleNamespace(verify_grant=AsyncMock(return_value=None), connect=AsyncMock(),
+                               resolve_grant_agent=AsyncMock(return_value="agent-1"))
+        pool = SimpleNamespace(engine="openclaw", host=host, acquire=AsyncMock(), release=AsyncMock(),
+                               runtime_service=AsyncMock(return_value=chat))
+        pools = SimpleNamespace(select=Mock(return_value=pool), admits=Mock(return_value=True))
+        async with host_installation_session(pools, self.store, instance="alpha", generation="e" * 64,
+                                            native_agent_id=receipt["agent_name"], agent_binding=binding) as dispatcher:
+            for _ in range(30):
+                await dispatcher.tick("alpha", "reinstall", receipt["inputs"])
+                row = self.store.get("alpha", "reinstall")
+                if row["phase"] == "running":
+                    break
+                await asyncio.sleep(0.02)
+        self.assertEqual((row["phase"], row["thread_id"], row["run_id"]), ("running", "thread-1", "run-1"))
+        self.assertEqual(native.native_submissions, 1)
+
     async def test_first_message_uses_scoped_host_hints_and_canonical_website(self):
         import json
         from agent_manage.adapters.openclaw.platform_host import OpenClawPlatformHost

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 1.0.022 - 2026-12-04
+
+- Explicit OpenClaw reinstalls replace same-path template files without an old
+  archive or baseline match, preserving protected and unrelated files. Reinstall
+  isolates Agents with overlapping workspaces before handing off installation.
+  Ordinary refresh conflict handling is unchanged.
+
 ## 1.0.021 - 2026-12-03
 
 - Seed a default public portfolio homepage when creating or configuring a managed Nginx container. It reads the site's public instance profile and preserves an existing homepage. The nginx-delivery Skill references the bundled card demo for future updates.
