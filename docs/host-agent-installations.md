@@ -70,17 +70,69 @@ Only use proxy target metadata on a request authenticated by the application's
 trusted proxy mechanism. Do not allow sibling domains to submit cross-origin writes.
 
 Edge owns website alias resolution and overwrites incoming forwarding headers.
-For Host website routes, configure `GatewayListener:TrustedWebsiteEdgeAddresses`
-with the exact TCP peer IPs dedicated to Edge traffic; never list a shared or
-untrusted intermediary. An empty list disables this new authority forwarding.
-Gateway sets the private Nginx request's Host to the validated HTTPS website
-authority. Keep the container ingress private to the trusted forwarding path.
+For HTTPS Host websites on `dola.site`, Edge overwrites
+`X-Unitag-Website-Host` with the incoming website hostname and forwards along
+the existing `/instances/{instanceIdentify}/web/...` route. Its upstream Host
+and TLS server name stay unchanged. Host Gateway validates the hostname syntax,
+sets the private Nginx request Host and removes the internal header. The header
+is routing metadata, not authorization. No Edge IP list is required.
 The generated Nginx mount uses that Host as the application-facing forwarded
 host and never copies an incoming X-Forwarded-Host. The upstream app's private
 Host and the scoped cookie policy remain unchanged. Chat and control do not
 use the new website authority policy.
 
+**Rollout TODO:** Evaluate connection-level Edge peer authentication separately
+if required. Do not interpret the website authority header as peer authentication.
+
 ### What the installation Agent receives
+
+For an existing OpenClaw Agent, the explicit local reinstall path is
+`reinstall-agent --template-name NAME --agent-name AGENT --template-zip-sha256 SHA256`.
+It uses the Host-staged `NAME.zip` (or an explicit `--template-zip-url`) and
+verifies the digest before planning changes. A legacy untracked workspace may
+provide `--previous-template-zip FILE --previous-template-zip-sha256 SHA256` as
+its baseline. The baseline is not executed. A template conflict stops the
+reinstall before it writes files or runs hooks. This includes locally edited
+workspace Skills, even when the new ZIP drops the file. Ordinary refresh
+retains its existing Skill update policy.
+
+Unlike deletion, reinstall does not require an exclusive workspace. If two
+Agents share a directory, reinstall updates the target's template files in
+place, so both Agents see those changes. It does not change their workspace
+bindings. With Host handoff enabled, only the named Agent is returned for
+installation; the command does not run a local hook for either Agent.
+
+The normal `add-agent` request is unchanged. The platform retry dispatcher must
+explicitly opt in and provide the pinned digest; deploying the Manager alone
+does not change the behavior of old retry requests.
+
+For a managed OpenClaw attachment with a matching hook receipt that records the
+current workspace identity,
+`delete-agent --agent-name AGENT --installation-id ID` is a separate destructive
+maintenance action. Stop the native Gateway and any processes still running in
+the target workspace first; the CLI does not stop them.
+It refuses the default Agent, overlapping workspaces and custom session stores.
+A failed setup may have reserved a website prefix without ever mounting it:
+if the supported Nginx configuration and the static public directory both show
+that the prefix is free, the reservation can be retired without a mount receipt.
+An existing route still requires that installation's mount receipt. Ambiguous
+routes and static site content are never deleted by guessing. Deletion removes
+the native registration, the dedicated workspace and native sessions. A running
+Nginx is reloaded even if a previous attempt already changed the file on disk.
+Native OpenClaw can move files to its Trash; this does not promise
+secure erasure. A retry against the same installation resumes cleanup; a stale
+installation ID cannot delete a replacement Agent. This command is not wired
+to the order UI or the failure-record DELETE API. Other engines do not acquire
+deletion support automatically.
+
+Successful deletion archives the active template baseline outside the workspace,
+so a later installation under the same Agent name cannot adopt it. On the next
+Host website-list read or overlapping site request, the shared Manager checks
+the completion receipt in the current instance mount and independently checks
+the prefix. Only the matching instance, path, Agent binding and installation
+ID can be retired from the active website list. If the trusted mount is unavailable,
+the entry is retained until it can be verified. Installation history and the
+original order snapshot remain historical, not a live list of websites.
 
 The first turn identifies the instance, native Agent and the actual installation
 inputs. For a script it gives the exact managed hook command. The Agent should

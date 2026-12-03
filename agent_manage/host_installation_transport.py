@@ -58,10 +58,16 @@ def add_host_installation_routes(app, store, pools):
         if any(not isinstance(body[key], str) for key in fields - {"inputs"}):
             raise ValueError("Invalid installation payload")
         current = await asyncio.to_thread(pools.admits, body["instanceIdentify"], body["generation"])
-        row = await asyncio.to_thread(store().accept, body["instanceIdentify"], body["installationId"],
-                                      body["agentBinding"], body["packageSha256"], body.get("publicPath"),
-                                      dispatch=(body["generation"], body["nativeAgentId"], body["inputs"]),
-                                      existing_only=not current)
+        def submit():
+            ledger = store()
+            if current and body.get("publicPath") is not None:
+                ledger.reconcile_websites(body["instanceIdentify"], pools.website_retired,
+                                          overlap=body["publicPath"])
+            return ledger.accept(body["instanceIdentify"], body["installationId"],
+                                 body["agentBinding"], body["packageSha256"], body.get("publicPath"),
+                                 dispatch=(body["generation"], body["nativeAgentId"], body["inputs"]),
+                                 existing_only=not current)
+        row = await asyncio.to_thread(submit)
         return installation_view(row)
 
     async def batch(request):
@@ -76,7 +82,11 @@ def add_host_installation_routes(app, store, pools):
 
     async def websites(request):
         instance = request.match_info["instance"]
-        rows = await asyncio.to_thread(store().websites, instance)
+        def read():
+            ledger = store()
+            ledger.reconcile_websites(instance, pools.website_retired)
+            return ledger.websites(instance)
+        rows = await asyncio.to_thread(read)
         return [{"publicPath": row["public_path"], "agentBinding": row["agent_binding"],
                  "installationId": row["installation_id"], "verifiedAtUtc": row["verified_at_utc"]}
                 for row in rows]

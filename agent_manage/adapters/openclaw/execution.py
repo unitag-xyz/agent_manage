@@ -14,6 +14,7 @@ class OpenClawExecution:
     operations = frozenset({
         "create_instance", "configure_instance", "activate_instance", "install_agent_service",
         "start_agent_services", "add_agent", "add_agents", "refresh_agent", "add_skill",
+        "reinstall_agent", "delete_agent",
         "codex_login", "codex_logout", "codex_status", "list_agents", "check_server_status",
         "get_current_gateway_token", "get_supported_models", "get_current_model",
         "update_model_catalog", "set_model", "add_tg_bot", "delete_tg_bot", "get_tg_bot_status",

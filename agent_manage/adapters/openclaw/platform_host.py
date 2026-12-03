@@ -170,6 +170,29 @@ class OpenClawPlatformHost:
         workspace = next(m["local"] for m in maps if m["native"] == "/home/node/.openclaw/workspace")
         return site_source(self.config_path(), Path(workspace), agent, prefix)
 
+    @staticmethod
+    def website_retired(mount, site):
+        from ...path_io import local_path
+        from .deletion import deletion_receipt_path
+        from .site_mount import verify_unassigned_prefix
+
+        agent, installation, prefix = site["native_agent_id"], site["installation_id"], site["public_path"]
+        try:
+            root = local_path(mount)
+            cfg = root / "config/openclaw.json"
+            receipt = json.loads(read_without_links(deletion_receipt_path(cfg, agent, installation), 4096))
+            if receipt != {"installation_id": installation, "agent": agent, "phase": "complete",
+                           "workspace": f"/home/node/.openclaw/data/{agent}", "public_path": prefix}:
+                return False
+            public_root = local_path(root / "workspace/public")
+            if not public_root.is_dir() or local_path(public_root / prefix.strip("/")).exists():
+                return False
+            ingress = read_without_links(cfg.parent / "nginx/nginx.conf", 256 << 10).decode()
+            verify_unassigned_prefix(ingress, prefix)
+        except (ValueError, OSError, TypeError, RecursionError):
+            return False
+        return True
+
     def read_config(self):
         return config_reader(self.native_version)(read_without_links(self.config_path(), 8 * 1024 * 1024))
 

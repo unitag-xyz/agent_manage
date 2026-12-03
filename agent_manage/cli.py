@@ -59,6 +59,7 @@ CLI_OPERATIONS = {
     "create-instance": "create_instance", "configure-instance": "configure_instance",
     "activate-instance": "activate_instance", "agent-install": "install_agent_service",
     "add-agent": "add_agent", "add-agents": "add_agents", "refresh-agent": "refresh_agent",
+    "reinstall-agent": "reinstall_agent", "delete-agent": "delete_agent",
     "add-skill": "add_skill", "set-model": "set_model", "codex-login": "codex_login",
     "codex-status": "codex_status", "codex-logout": "codex_logout",
     "sessions-segments-history": "segment_history", "sessions-segments-message-get": "segment_message_get",
@@ -129,6 +130,18 @@ def build_parser():
     add_agent.add_argument("--base-url")
     add_agent.add_argument("--template-zip-url")
     add_agent.add_argument("--template-zip-sha256")
+    reinstall = subparsers.add_parser("reinstall-agent")
+    reinstall.add_argument("--host-install-handoff", action="store_true", help=argparse.SUPPRESS)
+    reinstall.add_argument("--agent-name", required=True)
+    reinstall.add_argument("--template-name", required=True)
+    reinstall.add_argument("--template-zip-url")
+    reinstall.add_argument("--template-zip-sha256", required=True)
+    reinstall.add_argument("--previous-template-zip")
+    reinstall.add_argument("--previous-template-zip-sha256")
+
+    delete_agent = subparsers.add_parser("delete-agent")
+    delete_agent.add_argument("--agent-name", required=True)
+    delete_agent.add_argument("--installation-id", required=True)
 
     add_agents = subparsers.add_parser("add-agents")
     add_agents.add_argument("--agents", required=True)
@@ -259,7 +272,7 @@ def _main(argv: Optional[List[str]] = None) -> int:
     sensitive_values: List[str] = []
     try:
         args = parser.parse_args(argv)
-        if args.command in ("create-instance", "add-agent") and (
+        if args.command in ("create-instance", "add-agent", "reinstall-agent") and (
             args.host_install_handoff != (os.getenv("UNITAG_HOST_INSTALL_HANDOFF") == "1")
         ):
             raise ValueError("Host installation handoff requires a matching broker invocation")
@@ -341,6 +354,17 @@ def _main(argv: Optional[List[str]] = None) -> int:
                 template_zip_url=args.template_zip_url,
                 template_zip_sha256=args.template_zip_sha256,
             )
+            print_json(_success_response(result, client))
+            return 0
+        if args.command == "reinstall-agent":
+            result = execute(agent_name=args.agent_name, template_name=args.template_name,
+                             template_zip_url=args.template_zip_url, template_zip_sha256=args.template_zip_sha256,
+                             previous_template_zip=args.previous_template_zip,
+                             previous_template_zip_sha256=args.previous_template_zip_sha256)
+            print_json(_success_response(result, client))
+            return 0
+        if args.command == "delete-agent":
+            result = execute(agent_name=args.agent_name, installation_id=args.installation_id)
             print_json(_success_response(result, client))
             return 0
         if args.command == "add-agents":

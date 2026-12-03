@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import tempfile
 from contextlib import ExitStack
 from pathlib import Path
 from time import perf_counter
@@ -12,14 +13,17 @@ from typing import Dict, List
 
 from .agent_hooks import HookError, run_hook, start_agents
 from .channel_management import ChannelManagementMixin
+from .deletion import AgentDeletionMixin
 from .activation import FlyActivationMixin
 from .gateway_management import GatewayManagementMixin
 from .manager_core import ManagerCore
 from .model_management import ModelManagementMixin
-from ...models import AddAgentRequest, AddAgentsRequest, CreateInstanceRequest
+from ...models import AddAgentRequest, AddAgentsRequest, CreateInstanceRequest, RefreshAgentRequest
 from ...core.agent_installations import installation_inputs, normalize_public_path
 from ...path_io import read_without_links
-from ...template_download import replace_template_archive
+from ...template_download import MAX_TEMPLATE_DOWNLOAD_BYTES, download_template_archive, normalize_sha256, replace_template_archive
+from ...path_io import open_without_links
+from ...template_safety import validate_safe_name
 from .provisioning import ProvisioningMixin
 from ...settings import normalize_image_quality, normalize_public_base_url, normalize_shop
 from .skill_management import SkillManagementMixin
@@ -49,6 +53,7 @@ def _legacy_website_package(package):
 class InstanceManagerV2(
     FlyActivationMixin,
     ChannelManagementMixin,
+    AgentDeletionMixin,
     ModelManagementMixin,
     GatewayManagementMixin,
     SkillManagementMixin,
@@ -189,6 +194,54 @@ class InstanceManagerV2(
                 base_url=base_url,
             )
         )
+
+    @staticmethod
+    def _snapshot_reinstall_zip(source, destination, digest):
+        digest = normalize_sha256(digest)
+        if not digest:
+            raise ValueError("Reinstall requires a SHA-256 for each ZIP")
+        checksum = hashlib.sha256()
+        total = 0
+        with os.fdopen(open_without_links(Path(source).expanduser().absolute()), "rb") as stream, destination.open("xb") as target:
+            for chunk in iter(lambda: stream.read(1 << 20), b""):
+                total += len(chunk)
+                if total > MAX_TEMPLATE_DOWNLOAD_BYTES:
+                    raise ValueError("Reinstall ZIP exceeds the archive limit")
+                checksum.update(chunk)
+                target.write(chunk)
+        if checksum.hexdigest() != digest:
+            raise ValueError("Reinstall ZIP SHA-256 mismatch")
+
+    def reinstall_agent(self, *, agent_name, template_name, template_zip_sha256, template_zip_url=None,
+                        previous_template_zip=None, previous_template_zip_sha256=None):
+        name = validate_safe_name(agent_name, "agent_name")
+        template = validate_safe_name(template_name, "template_name")
+        digest = normalize_sha256(template_zip_sha256)
+        previous_zip, previous_digest = previous_template_zip, previous_template_zip_sha256
+        if not digest or bool(previous_zip) != bool(previous_digest):
+            raise ValueError("Reinstall requires the target ZIP SHA-256 and, if provided, both previous ZIP and SHA-256")
+        with tempfile.TemporaryDirectory(prefix="agent-reinstall-") as temporary:
+            root = Path(temporary)
+            archive = root / "target.zip"
+            if template_zip_url:
+                archive = download_template_archive(template_zip_url, archive, expected_sha256=digest)
+            else:
+                self._snapshot_reinstall_zip(self.template_root / f"{template}.zip", archive, digest)
+            baseline = root / "previous.zip" if previous_zip else None
+            if baseline:
+                self._snapshot_reinstall_zip(previous_zip, baseline, previous_digest)
+
+            def install(workspace, source, result):
+                if os.environ.get("UNITAG_HOST_INSTALL_HANDOFF") == "1":
+                    result["installationHandoff"] = self._install_agent_hooks(
+                        [], [name], [workspace], package_dirs=[source])
+                elif "install.sh" in installation_inputs(source):
+                    result["install"] = run_hook(self.config_path, name, workspace, "install", force=True)
+                return result
+
+            return self.refresh_agent(
+                RefreshAgentRequest(name, agent_zip=str(archive), template_name=template, template_only=True),
+                reinstall={"archive_sha256": digest, "baseline_zip": baseline, "install": install})
 
     def _rollback_agent_provisions(self, steps, provisions) -> None:
         for item in reversed(provisions):

@@ -148,8 +148,9 @@ class LocalRunner:
         self._log(f"done ({returncode}): {command_text}")
         return result
 
-    def run_json(self, args: Sequence[str], timeout: Optional[float] = None):
-        result = self.run(args, timeout=timeout)
+    def run_json(self, args: Sequence[str], timeout: Optional[float] = None, *,
+                 env_overrides: Optional[dict[str, str]] = None):
+        result = self.run(args, timeout=timeout, env_overrides=env_overrides)
         if result.skipped:
             return {"skipped": True, "command": result.command_text}
         if not result.stdout.strip():

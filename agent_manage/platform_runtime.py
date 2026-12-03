@@ -194,6 +194,15 @@ class SharedPlatformRuntimePool:
         current = self.pools.get(runtime)
         return current is None or current[0]["bindingId"] != generation or current[0] == value
 
+    def website_retired(self, site):
+        instance = site["instance_id"]
+        profile = self.profile(instance)
+        if profile is None:
+            return False
+        factory = platform_host_factory(profile.get("engine", DEFAULT_ENGINE))
+        check = getattr(factory, "website_retired", None)
+        return bool(check and check(profile["mountRoot"], site) and self.profile(instance) == profile)
+
     def select(self, runtime, generation):
         value = self.profile(runtime)
         if value is None or value["bindingId"] != generation:

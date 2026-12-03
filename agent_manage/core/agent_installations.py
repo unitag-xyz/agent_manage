@@ -337,3 +337,21 @@ class InstallationStore:
             return [dict(row) for row in db.execute("""
                 SELECT * FROM instance_websites WHERE instance_id = ? ORDER BY public_path
             """, (instance,))]
+
+    def reconcile_websites(self, instance, retired, *, overlap=None):
+        """Release only the active registration observed before checking its deletion receipt."""
+        _validate_id(instance)
+        path = normalize_public_path(overlap) if overlap is not None else None
+        with self.database._connect() as db:
+            candidates = [dict(row) for row in db.execute("""
+                SELECT w.*, d.native_agent_id FROM instance_websites w JOIN agent_installation_dispatch d
+                USING(instance_id, installation_id) WHERE w.instance_id = ?
+                AND (? IS NULL OR instr(w.public_path, ?) = 1 OR instr(?, w.public_path) = 1)
+            """, (instance, path, path, path))]
+        # Filesystem I/O must not hold a SQLite write lock.
+        removals = [(instance, site["public_path"], site["agent_binding"], site["installation_id"])
+                    for site in candidates if retired(site)]
+        if removals:
+            with self.database._connect() as db:
+                db.executemany("""DELETE FROM instance_websites WHERE instance_id=? AND public_path=?
+                                  AND agent_binding=? AND installation_id=?""", removals)

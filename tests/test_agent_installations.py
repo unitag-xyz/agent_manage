@@ -128,6 +128,23 @@ class AgentInstallationTests(unittest.TestCase):
         self.assertEqual(result["phase"], "verifying")
         self.assertEqual(self.store.websites("alpha"), [])
 
+    def test_late_deletion_proof_cannot_retire_a_newer_installation_of_the_same_agent(self):
+        for install in ("old", "new"):
+            self.store.accept("alpha", install, "binding", "b" * 64, "/game",
+                              dispatch=("a" * 64, "demo", ["install.sh"]))
+            self.store.advance("alpha", install, "waitingForRuntime", "dispatching", thread_id="thread")
+            self.store.advance("alpha", install, "dispatching", "running", run_id="run")
+            self.store.advance("alpha", install, "running", "verifying")
+            if install == "old":
+                self.store.advance("alpha", install, "verifying", "installed", website_verified=True)
+
+        def late_proof(site):
+            self.assertEqual(site["installation_id"], "old")
+            self.assertTrue(self.store.advance("alpha", "new", "verifying", "installed", website_verified=True))
+            return True
+        self.store.reconcile_websites("alpha", late_proof)
+        self.assertEqual([s["installation_id"] for s in self.store.websites("alpha")], ["new"])
+
     def test_website_and_success_commit_together_only_after_verification(self):
         self.accept()
         self.store.advance("alpha", "install-1", "waitingForRuntime", "dispatching", thread_id="thread-1")

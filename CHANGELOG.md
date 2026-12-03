@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 1.0.020 - 2026-12-03
+
+- Add an explicit, ZIP-pinned reinstall mode for an existing OpenClaw Agent.
+  Refresh the managed files before executing or handing off installation,
+  preserve user data, and stop on conflicts including locally edited Skills.
+  A shared workspace can be reinstalled without dispatching another Agent. Legacy workspaces can use a
+  verified previous ZIP as their file baseline.
+- Add local deletion for a verified OpenClaw attachment in maintenance mode.
+  Native sessions, the dedicated workspace and owned website routing are
+  removed separately from uninstalling a failed order record. Failed setups
+  with an unused website reservation can be removed. Cleanup resumes Nginx
+  reloads after interruption, archives obsolete template state, and lets the
+  Host release verified retired website registrations without erasing history.
+
 - Stop requiring an installation Agent to create a public website proof file. The
   Host checks the assigned site source and the actual public HTML instead.
 

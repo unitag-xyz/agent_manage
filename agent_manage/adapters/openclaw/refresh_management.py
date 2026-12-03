@@ -31,7 +31,7 @@ from ...template_safety import validate_safe_name, validate_template_archive
 
 def _protected(relative: Path) -> bool:
     # Runtime/user data never becomes template-owned, including on first adoption.
-    return any(part.lower() in {"memory", "memory.md", "sessions", "credentials",
+    return any(part.lower() in {"memory", "memory.md", "sessions", "credentials", "user-data", "node_modules",
                                ".git", ".openclaw", ".env", "auth-profiles.json"}
                or part.lower().startswith(".env.") for part in relative.parts) or (
         relative.name.lower() in {"user.md", "tools.md", "openclaw.json"}
@@ -93,7 +93,7 @@ class RefreshManagementMixin:
         except (KeyError, ValueError, zipfile.BadZipFile):
             return None
 
-    def refresh_agent(self, request: RefreshAgentRequest) -> dict:
+    def refresh_agent(self, request: RefreshAgentRequest, *, reinstall=None) -> dict:
         name = validate_safe_name(request.agent_name, "agent_name")
         if request.models_only and request.template_only:
             raise ValueError("Choose only one refresh scope")
@@ -174,10 +174,38 @@ class RefreshManagementMixin:
                                                                                 destination=destination))
                 if template_error is None:
                     source, template_name = self._refresh_source(request, previous, stage, archive_override)
+                    planning_state = previous
+                    if reinstall:
+                        if previous and previous.get("template_name") != template_name:
+                            raise ValueError("Reinstall template does not match the installed template")
+                        if not previous and reinstall["baseline_zip"]:
+                            old_stage = stage / "previous"
+                            old_stage.mkdir()
+                            old_request = RefreshAgentRequest(name, agent_zip=str(reinstall["baseline_zip"]),
+                                                               template_name=template_name, template_only=True)
+                            old_source, _ = self._refresh_source(old_request, {}, old_stage)
+                            self._check_reinstall_manifest(old_source, template_name)
+                            planning_state, _, _, _ = self._refresh_template_plan(
+                                name, workspace, old_source, template_name, {}, old_stage, False, reinstalling=True)
+                            # The previous ZIP supplies expected bytes, not a prior refresh's decisions.
+                            planning_state["pending_conflicts"] = {}
+                            for path, expected in planning_state["files"].items():
+                                live = fingerprint(_safe_target(workspace, path.removeprefix("workspace/")))
+                                if live is not None and live["sha256"] == expected["sha256"]:
+                                    expected["mode"] = live["mode"]
+                        self._check_reinstall_manifest(source, template_name)
                     new_state, plan, conflicts, template_result = self._refresh_template_plan(
-                        name, workspace, source, template_name, previous, stage,
-                        request.replace_modified,
+                        name, workspace, source, template_name, planning_state, stage,
+                        request.replace_modified, reinstalling=bool(reinstall),
                     )
+                    if reinstall:
+                        if conflicts or template_result["local_overrides"]:
+                            paths = [item["path"] for item in conflicts] + template_result["local_overrides"]
+                            raise ValueError("REINSTALL_TEMPLATE_CONFLICT: package files conflict with the workspace; "
+                                             "use a verified previous ZIP or resolve local edits first: "
+                                             + ", ".join(Path(path).name for path in paths[:8]))
+                        new_state["archive_sha256"] = reinstall["archive_sha256"]
+                        template_result["archive_sha256"] = reinstall["archive_sha256"]
                     if target_version:
                         if template_result["version_after"] != target_version:
                             raise ValueError(f"Template version mismatch: expected {target_version}, got {template_result['version_after']}")
@@ -233,7 +261,7 @@ class RefreshManagementMixin:
             self._verify_refresh_unchanged(plan, original_config)
             metadata_changed = new_state is not None and any(
                 new_state.get(key) != previous.get(key)
-                for key in ("template_name", "version", "package_hash", "files", "pending_conflicts")
+                for key in ("template_name", "version", "package_hash", "files", "pending_conflicts", "archive_sha256")
             )
             if not plan and candidate == config and not metadata_changed:
                 if request.restart:
@@ -241,6 +269,8 @@ class RefreshManagementMixin:
                     result.update(gateway_restarted=True, activation_verified=True, restart_required=False)
                 result["backup_path"] = None
                 archives.close()
+                if reinstall:
+                    return reinstall["install"](workspace, source, result)
                 return self._refresh_install(request, workspace, result)
             job_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:12]
             backup = state_root / "backups" / job_id
@@ -384,7 +414,14 @@ class RefreshManagementMixin:
             archives.close()  # Keep the synced archive even if installation needs a retry.
             # Installation may change dependencies, services and external files.
             # Run after the refresh transaction, never pretend to roll it back.
+            if reinstall:
+                return reinstall["install"](workspace, source, result)
             return self._refresh_install(request, workspace, result)
+
+    def _check_reinstall_manifest(self, source, template_name):
+        identify = self._load_template_manifest(source).get("id")
+        if identify is not None and identify != template_name:
+            raise ValueError("Reinstall ZIP template ID does not match the requested template")
 
     def _refresh_install(self, request, workspace, result):
         if request.models_only:
@@ -454,7 +491,7 @@ class RefreshManagementMixin:
             raise FileNotFoundError(f"Template directory not found: {source}")
         return source.resolve(), name
 
-    def _refresh_template_plan(self, name, workspace, source, template_name, previous, stage, force):
+    def _refresh_template_plan(self, name, workspace, source, template_name, previous, stage, force, *, reinstalling=False):
         if source.is_relative_to(workspace) or workspace.is_relative_to(source):
             raise ValueError("Template source and workspace must not overlap")
         for item in source.rglob("*"):
@@ -496,8 +533,8 @@ class RefreshManagementMixin:
             candidates[f"workspace/{relative.as_posix()}"] = item
         # Built-ins take precedence, as in provisioning; merge shared files
         # without removing files that no longer appear in either source.
-        builtin_common = self._builtin_common_skill_sources()
-        for skill in [*common, *builtin_common]:
+        builtin_common = self._builtin_common_skill_sources() if not reinstalling else []
+        for skill in [*common, *builtin_common] if not reinstalling else []:
             if skill.is_symlink() or not skill.is_dir() or not (skill / "SKILL.md").is_file():
                 raise ValueError(f"Common skill must contain SKILL.md: {skill}")
             skill_name = validate_safe_name(skill.name, "skill_name")
@@ -537,7 +574,7 @@ class RefreshManagementMixin:
         plan, conflicts, overrides = [], [], []
         for key in sorted(set(files) | set(old_files) | set(pending)):
             scope, relative = key.split("/", 1)
-            if scope not in roots or _protected(Path(relative)):
+            if scope not in roots or (scope == "common" and reinstalling) or _protected(Path(relative)):
                 continue
             target = _safe_target(roots[scope], relative)
             before, after, old = fingerprint(target), files.get(key), old_files.get(key)
@@ -548,7 +585,7 @@ class RefreshManagementMixin:
             # Skills are template capabilities: refresh them even without an old
             # baseline or when the installed copy was modified/deleted locally.
             # The protected-path check above and transactional backups still apply.
-            template_skill = scope == "common" or Path(relative).parts[0] == "skills"
+            template_skill = not reinstalling and (scope == "common" or Path(relative).parts[0] == "skills")
             if not template_skill and key not in pending and old is not None and old == after:
                 overrides.append(str(target))
                 continue

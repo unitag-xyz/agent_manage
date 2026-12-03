@@ -207,8 +207,10 @@ def run_hook(config_path: Path, agent: str, workspace: Path, hook: str, *, dry_r
             secrets = _secrets(config, env)
             if installation_id:
                 attempt = resume_after + 1 if repair else 1
+                workspace_stat = workspace.stat()
                 state.update(workspace=str(workspace), setup_attempt=attempt, setup_status="running",
-                             installation_id=installation_id)
+                             installation_id=installation_id,
+                             workspace_identity=[workspace_stat.st_dev, workspace_stat.st_ino])
                 state.pop("repair_step", None)
                 state.pop("repair_signature", None)
                 # Consume the previous failure reference under the lock before either script can run.

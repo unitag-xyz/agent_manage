@@ -7,6 +7,7 @@ from ...core.transactions import runtime_write_lock
 
 WRITES = frozenset({
     "create_instance", "configure_instance", "add_agent", "add_agents", "add_skill",
+    "reinstall_agent", "delete_agent",
     "refresh_agent", "add_tg_bot", "delete_tg_bot", "add_feishu_bot", "delete_feishu_bot",
     "add_weixin_bot", "delete_weixin_bot", "set_model", "update_model_catalog",
     "install_agent_service", "start_agent_services", "_codex_configure_models", "_codex_restore_models",
