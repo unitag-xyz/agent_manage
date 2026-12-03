@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 1.0.023 - 2026-12-04
+
+- Resolve implicit OpenClaw workspaces from the native Agent roster before
+  checking reinstall overlap. Reject incomplete or inconsistent bindings.
+
 ## 1.0.022 - 2026-12-04
 
 - Explicit OpenClaw reinstalls replace same-path template files without an old

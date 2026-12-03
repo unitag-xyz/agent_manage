@@ -101,6 +101,9 @@ and only changes the named Agent's workspace binding. It does not copy files
 from the shared directory, change another Agent's binding, or delete native
 sessions. With Host handoff enabled, the command returns only the named
 Agent for installation and does not execute a local hook.
+When a configured Agent has no explicit workspace, reinstall reads the
+native OpenClaw roster to resolve its effective path before checking overlap.
+An incomplete or inconsistent roster aborts the operation.
 The existing delete command is restricted to the original canonical
 attachment layout; it does not automatically delete relocated workspaces.
 

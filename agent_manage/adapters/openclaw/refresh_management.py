@@ -55,30 +55,52 @@ def _safe_target(root: Path, relative: str) -> Path:
 
 
 class RefreshManagementMixin:
+    def _native_reinstall_workspaces(self, configured):
+        # Let the selected OpenClaw version resolve default, profile and per-Agent paths.
+        roster = self.runner.run_json([self.bin, "agents", "list", "--json"],
+            timeout=self.OPENCLAW_COMMAND_TIMEOUT_SECONDS,
+            env_overrides={"OPENCLAW_CONFIG_PATH": str(self.config_path)})
+        paths = {}
+        for entry in roster if isinstance(roster, list) else []:
+            agent = entry.get("id") if isinstance(entry, dict) else None
+            value = entry.get("workspace") if isinstance(entry, dict) else None
+            if not isinstance(agent, str) or agent not in configured or agent in paths or not isinstance(value, str):
+                raise ValueError("Cannot verify native Agent workspace roster")
+            path = Path(value)
+            if not path.is_absolute() or ".." in path.parts:
+                raise ValueError("Cannot verify native Agent workspace roster")
+            if configured[agent] is not None and configured[agent] != path:
+                raise ValueError("Native Agent workspace disagrees with the config binding")
+            paths[agent] = path
+        if paths.keys() != configured.keys():
+            raise ValueError("Cannot verify native Agent workspace roster")
+        return paths
+
     def _reinstall_workspace(self, name, workspace, config):
         agents = config["agents"]
         entries = agents.get("list", [])
-        default = agents.get("defaults", {}).get("workspace")
-        target = None
-        others = []
+        if not entries and name == "main":
+            entries = [{"id": "main"}]
+        configured = {}
+        seen = set()
         for entry in entries:
             agent = entry.get("id") if isinstance(entry, dict) else None
-            if not isinstance(agent, str) or not agent:
+            if not isinstance(agent, str) or not agent or agent.casefold() in seen:
                 raise ValueError("Cannot verify Agent workspace ownership")
-            value = entry.get("workspace") or default
-            if not isinstance(value, str) or not value or not Path(value).expanduser().is_absolute():
+            seen.add(agent.casefold())
+            value = entry.get("workspace")
+            if value is not None and not isinstance(value, str):
                 raise ValueError("Cannot verify Agent workspace ownership")
-            path = Path(value).expanduser()
-            if agent.lower() == name.lower():
-                if target is not None or agent != name or local_path(path) != workspace:
-                    raise ValueError("Reinstall Agent workspace is ambiguous or changed")
-                target = entry
-            else:
-                others.append(path.resolve())
-        if target is None:
-            if name != "main" or entries or not default or local_path(Path(default).expanduser()) != workspace:
-                raise ValueError("Cannot verify reinstall Agent binding")
-            return workspace, config
+            path = Path(value.strip()).expanduser() if value and value.strip() else None
+            if path is not None and (not path.is_absolute() or ".." in path.parts):
+                raise ValueError("Cannot verify Agent workspace ownership")
+            configured[agent] = path
+        if name not in configured:
+            raise ValueError("Cannot verify reinstall Agent binding")
+        paths = self._native_reinstall_workspaces(configured) if None in configured.values() else configured
+        if local_path(paths[name]) != workspace:
+            raise ValueError("Reinstall Agent workspace is ambiguous or changed")
+        others = [path.resolve() for agent, path in paths.items() if agent != name]
         if not any(workspace.is_relative_to(other) or other.is_relative_to(workspace) for other in others):
             return workspace, config
 
@@ -88,7 +110,7 @@ class RefreshManagementMixin:
                                    for other in [workspace, *others]):
             raise ValueError("Cannot allocate an exclusive reinstall workspace")
         candidate = deepcopy(config)
-        candidate["agents"]["list"][entries.index(target)]["workspace"] = str(private)
+        next(entry for entry in candidate["agents"]["list"] if entry["id"] == name)["workspace"] = str(private)
         return private, candidate
 
     def _latest_template_release(self, name, config):

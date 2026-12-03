@@ -219,6 +219,33 @@ class RefreshManagementTest(unittest.TestCase):
             self.manager.reinstall_agent(agent_name="demo", template_name="demo", template_zip_sha256=digest)
         self.assertIn("# old", (self.workspace / "install.sh").read_text())
 
+    def test_reinstall_isolates_implicit_default_workspace_overlap(self):
+        _, _, digest = self._reinstall_archives()
+        self.config["agents"]["list"].insert(0, {"id": "main"})
+        self.config_path.write_text(json.dumps(self.config))
+        roster = [{"id": name, "workspace": str(self.workspace)} for name in ("main", "demo")]
+        with patch.object(self.runner, "run_json", return_value=roster, create=True), patch.dict(
+                os.environ, {"UNITAG_HOST_INSTALL_HANDOFF": "1", "UNITAG_AGENT_HOOKS_DEFER": "0"}):
+            result = self.manager.reinstall_agent(agent_name="demo", template_name="demo", template_zip_sha256=digest)
+        self.assertEqual(result["installationHandoff"][0]["state"], "awaitingHost")
+        self.assertNotEqual(Path(result["workspace"]), self.workspace)
+        self.assertIn("# old", (self.workspace / "install.sh").read_text())
+        self.assertEqual(json.loads(self.config_path.read_bytes())["agents"]["list"][0], {"id": "main"})
+
+    def test_reinstall_rejects_partial_native_roster_or_changed_target(self):
+        _, _, digest = self._reinstall_archives()
+        self.config["agents"]["list"].insert(0, {"id": "main"})
+        self.config_path.write_text(json.dumps(self.config))
+        target = {"id": "demo", "workspace": str(self.workspace)}
+        fallback = {"id": "main", "workspace": str(self.root / "implicit")}
+        for roster in ([target], [fallback, target, fallback],
+                       [fallback, {**target, "workspace": str(self.root / "different")}]):
+            with self.subTest(roster=roster), patch.object(self.runner, "run_json", return_value=roster, create=True):
+                with self.assertRaisesRegex(ValueError, "native Agent workspace roster|disagrees with the config"):
+                    self.manager.reinstall_agent(agent_name="demo", template_name="demo", template_zip_sha256=digest)
+        self.assertEqual(json.loads(self.config_path.read_bytes()), self.config)
+        self.assertIn("# old", (self.workspace / "install.sh").read_text())
+
     def test_isolated_reinstall_keeps_existing_binding_when_validation_fails(self):
         _, _, digest = self._reinstall_archives()
         self.config["agents"]["list"].append({"id": "peer", "workspace": str(self.workspace)})

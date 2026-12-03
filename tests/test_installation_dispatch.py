@@ -95,7 +95,8 @@ class InstallationDispatcherTests(unittest.IsolatedAsyncioTestCase):
         workspace.mkdir()
         (workspace / "install.sh").write_text("#!/bin/sh\nexit 99\n")
         config = self.root / "openclaw.json"
-        config.write_text(json.dumps({"agents": {"list": [{"id": "demo", "workspace": str(workspace)}]}}))
+        config.write_text(json.dumps({"agents": {"list": [{"id": "main"},
+                                                           {"id": "demo", "workspace": str(workspace)}]}}))
         archive = self.root / "demo.zip"
         with zipfile.ZipFile(archive, "w") as bundle:
             bundle.writestr("template.yaml", "id: demo\nversion: 0.1.4\n")
@@ -103,12 +104,16 @@ class InstallationDispatcherTests(unittest.IsolatedAsyncioTestCase):
             bundle.writestr("install.sh", "#!/bin/sh\nexit 0\n")
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         runner = Mock(openclaw_bin="openclaw", dry_run=False)
+        runner.run_json.return_value = [{"id": "main", "workspace": str(self.root / "workspace")},
+                                        {"id": "demo", "workspace": str(workspace)}]
         manager = InstanceManagerV2(runner, config_path=str(config), template_root=str(self.root))
         with patch.dict(os.environ, {"UNITAG_HOST_INSTALL_HANDOFF": "1", "UNITAG_AGENT_HOOKS_DEFER": "0"}):
             receipt, = manager.reinstall_agent(agent_name="demo", template_name="demo",
                 template_zip_sha256=digest)["installationHandoff"]
         self.assertEqual(receipt, {"agent_name": "demo", "inputs": ["install.md", "install.sh"], "state": "awaitingHost"})
         self.assertEqual((workspace / "install.sh").read_text(), "#!/bin/sh\nexit 0\n")
+        self.assertEqual(runner.run_json.call_args.args[0], ["openclaw", "agents", "list", "--json"])
+        self.assertEqual(runner.run_json.call_args.kwargs["env_overrides"]["OPENCLAW_CONFIG_PATH"], str(config))
 
         binding = "reinstall-binding"
         self.store.accept("alpha", "reinstall", binding, digest, dispatch=("e" * 64, receipt["agent_name"], receipt["inputs"]))
