@@ -1,6 +1,6 @@
 """V2 instance management flow for OpenClaw agent provisioning."""
 
-__version__ = "1.0.018"
+__version__ = "1.0.019"
 
 from .cli import main
 

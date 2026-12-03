@@ -10,6 +10,12 @@ from agent_manage.adapters.openclaw import container_runtime
 
 
 class ContainerRuntimeTest(unittest.TestCase):
+    def test_default_nginx_template_uses_relative_redirects(self):
+        template = Path(__file__).resolve().parents[1] / "container-image" / "nginx.conf"
+        rendered = template.read_text(encoding="utf-8").replace("__UNITAG_NGINX_PORT__", "8080")
+        container_runtime.validate_nginx_config(rendered, 8080)
+        self.assertIn("absolute_redirect off;", rendered)
+
     def _valid_config(self, public_root: str, runtime_root: str, port: int = 8080) -> str:
         return (
             f"pid {runtime_root}/nginx.pid;\n"
