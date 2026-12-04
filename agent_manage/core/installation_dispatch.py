@@ -53,7 +53,7 @@ class InstallationDispatcher:
             raise APIError("DISPATCH_UNKNOWN", "Installation operation is ambiguous")
         return items[0] if items else None
 
-    async def tick(self, instance, installation, inputs, *, repair_receipt=None, hook_not_started=None):
+    async def tick(self, instance, installation, inputs, *, hook_not_started=None):
         """One short scheduling step. Never waits for model output."""
         if tuple(inputs) not in INSTALL_INPUTS:
             raise ValueError("An installation must have recognized template inputs")
@@ -145,12 +145,9 @@ class InstallationDispatcher:
                             self.installations.continue_before_hook(instance, installation, row["thread_id"], row["run_id"])
                     else:
                         advance("installed" if docs_only else "verifying")
+                elif result.get("status") == "failed" and "install.sh" in inputs:
+                    # A Gateway error reply is not the outcome of the managed install/start hook.
+                    advance("verifying")
                 elif result.get("status") in ("failed", "cancelled", "timed_out"):
-                    attempt = (await repair_receipt() if result["status"] == "failed" and "install.sh" in inputs
-                               and repair_receipt is not None else None)
-                    if attempt is not None:
-                        self.installations.schedule_repair(instance, installation, row["thread_id"], row["run_id"],
-                                                           *attempt, expected=phase)
-                    else:
-                        advance("failed", error_code="INSTALL_RUN_TIMED_OUT" if result["status"] == "timed_out" else "INSTALL_RUN_FAILED")
+                    advance("failed", error_code="INSTALL_RUN_TIMED_OUT" if result["status"] == "timed_out" else "INSTALL_RUN_FAILED")
         return self.installations.get(instance, installation)

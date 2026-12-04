@@ -162,7 +162,7 @@ class InstallationDispatcherTests(unittest.IsolatedAsyncioTestCase):
             await dispatcher.tick("alpha", "setup-1", self.inputs)
         message, = chat.messages
         for expected in ("instanceIdentify: alpha", workspace, "installation_env.py", "Docker socket", "systemctl",
-                         "/tmp/nginx/fallback-nginx.conf", "Chromium",
+                         "/tmp/nginx/fallback-nginx.conf", "Chromium", "Do not use Bash PIPESTATUS in sh",
                          "install.md", "agent-install --if-needed --installation-id setup-1 --agent native-1",
                          "official", "deepseek-v4-flash", "401", "its own model client", "OpenClaw",
                          "${VAR}", "SecretRef", "command -v node",
@@ -171,6 +171,9 @@ class InstallationDispatcherTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(str(self.root), message)
         self.assertNotIn("other-workspace", message)
         self.assertIn("installation_tools.py mount", message)
+        self.assertIn("--port PORT --token-header NAME --token-file FILE", message)
+        self.assertIn("--port PORT --no-proxy-token", message)
+        self.assertIn("--managed-proxy", message)
         self.assertIn("Never replace the server's default location", message)
         for stage in ("inspect", "check-change", "verify"):
             scoped = f"installation_tools.py {stage} --instance alpha --installation setup-1 --agent native-1 --prefix /ball-game/"
@@ -302,25 +305,60 @@ class InstallationDispatcherTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(row["phase"], expected)
         self.assertEqual(self.store.websites("alpha"), [])
 
+    async def test_failed_run_reconciles_late_hook_without_resubmission(self):
+        import json
+        from agent_manage.host_installation_worker import run_installation_batch
+        self.store.accept("alpha", "late", "late-binding", "c" * 64, dispatch=("d"*64, "web", self.inputs))
+        self.store.advance("alpha", "late", "waitingForRuntime", "dispatching", thread_id="thread")
+        self.store.advance("alpha", "late", "dispatching", "running", run_id="run")
+        dispatcher = InstallationDispatcher(self.store, None, self.lease, "alpha", "agent-1", "late-binding")
+        with patch.object(dispatcher, "_call", AsyncMock(return_value={
+            "status":"failed","observation":"known","threadId":"thread","runId":"run"})) as call:
+            state = await dispatcher.tick("alpha", "late", self.inputs)
+            call.assert_awaited_once_with("runs.get", runId="run")
+        self.assertEqual(state["phase"], "verifying")
+        pools = Mock()
+        pools.admits.return_value = True
+        pools.select.return_value.host.config_path.return_value = self.root / "openclaw.json"
+        receipt = self.root / "agent-manage/hooks/web.json"
+        receipt.parent.mkdir(parents=True)
+        for installation, phase in (("other","verifying"),("late","installed")):
+            receipt.write_text(json.dumps({"installation_id":installation,"setup_status":"complete"}))
+            await run_installation_batch(self.store, pools, None)
+            self.assertEqual(self.store.get("alpha","late")["phase"], phase)
+
     async def test_cancel_unknown_and_failed_runs_require_different_recovery_decisions(self):
         for status, observation, expect in (("cancelled", "known", "failed"), ("timed_out", "known", "failed"),
                                           ("failed", "unknown", "running"),
-                                          ("failed", "known", "repairPending")):
+                                          ("failed", "known", "verifying")):
             store = InstallationStore(InstanceProfileStore(self.root / (status + observation)))
             store.accept("alpha", "setup", "binding-1", "c" * 64, dispatch=("a" * 64, "main", self.inputs))
             store.advance("alpha", "setup", "waitingForRuntime", "dispatching", thread_id="thread")
             store.advance("alpha", "setup", "dispatching", "running", run_id="first")
             dispatcher = InstallationDispatcher(store, None, self.lease, "alpha", "agent-1", "binding-1")
-            repair = AsyncMock(return_value=(1, "f" * 64))
             with patch.object(dispatcher, "_call", AsyncMock(return_value={
                 "status": status, "observation": observation, "threadId": "thread", "runId": "first"})):
-                row = await dispatcher.tick("alpha", "setup", self.inputs, repair_receipt=repair)
+                row = await dispatcher.tick("alpha", "setup", self.inputs)
             self.assertEqual(row["phase"], expect)
-            self.assertEqual(repair.await_count, int(expect == "repairPending"))
-            if expect == "repairPending":
+            if expect == "verifying":
+                store.schedule_repair("alpha", "setup", "thread", "first", 1, "f" * 64)
                 store.advance("alpha", "setup", "repairPending", "dispatching")
                 store.advance("alpha", "setup", "dispatching", "running", run_id="second")
                 self.assertFalse(store.advance("alpha", "setup", "running", "failed", expected_repair=0))
+
+    async def test_receipt_deadline_survives_restart_and_ignores_stale_run(self):
+        self.store.advance("alpha", "setup-1", "waitingForRuntime", "dispatching", thread_id="thread")
+        self.store.advance("alpha", "setup-1", "dispatching", "running", run_id="first")
+        self.store.advance("alpha", "setup-1", "running", "verifying")
+        row = self.store.get("alpha", "setup-1")
+        self.store.await_verification(row, "hook", "INSTALL_RECEIPT_TIMEOUT", 120)
+        reopened = InstallationStore(InstanceProfileStore(self.root))
+        with reopened.database._connect() as db:
+            db.execute("UPDATE agent_installations SET verify_wait_since=verify_wait_since-122")
+        reopened.await_verification({**row, "run_id":"other"}, "hook", "INSTALL_RECEIPT_TIMEOUT", 120)
+        self.assertEqual(reopened.get("alpha", "setup-1")["phase"], "verifying")
+        reopened.await_verification(row, "hook", "INSTALL_RECEIPT_TIMEOUT", 120)
+        self.assertEqual(reopened.get("alpha", "setup-1")["error_code"], "INSTALL_RECEIPT_TIMEOUT")
 
     async def test_scheduler_reaches_installed_after_repair_with_real_shell_and_chat_ledger(self):
         import json

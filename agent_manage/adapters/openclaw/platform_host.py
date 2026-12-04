@@ -35,7 +35,11 @@ def installation_runtime_hint(*, workspace, instance, installation, agent, prefi
             "use installation_env.py if present, otherwise pwd -P, test -w . "
             "and command -v on the required tools. Install only workspace-local dependencies. Do not use sudo, "
             "systemctl, the Docker socket, privileged mode, host mounts, other Agents' workspaces or global "
-            "package installs. Do not disable browser sandboxing or auto-download a browser as a workaround. "
+            "package installs. Use POSIX /bin/sh syntax for exec checks. For Chrome or another probe, run "
+            "the command without a pipeline, save its exit status immediately, then inspect its output. "
+            "Do not use Bash PIPESTATUS in sh. A broken diagnostic is not a failed installation: fix and "
+            "repeat only that check, never the successful hook. Do not ignore a real check failure. "
+            "Do not disable browser sandboxing or auto-download a browser as a workaround. "
             "For required model "
             "setup, look up only the assigned entry under models.providers in the instance OpenClaw config "
             "(/home/node/.openclaw/openclaw.json). Check its model catalog; do not copy an unresolved "
@@ -50,9 +54,15 @@ def installation_runtime_hint(*, workspace, instance, installation, agent, prefi
                  "if /tmp/nginx/fallback-nginx.conf is active, do not edit it or blindly reload. "
                  "Write public files only beneath the assigned site prefix. Keep the existing single listener, "
                  "public root, MIME include, autoindex off and disable_symlinks on; no alias or extra includes. "
-                   "Never replace the server's default location. After the managed hook starts the app, run:\n"
-                   + command("mount") + " --port PORT\n"
-                   "Substitute its actual running loopback port. The helper installs the scoped proxy, "
+                   "Never replace the server's default location. Once the managed hook starts the app, "
+                   "run exactly one of these two commands, substituting the actual workspace-owned port "
+                   "and app-specific authentication settings:\n"
+                   + command("mount") + " --port PORT --token-header NAME --token-file FILE\n"
+                   + command("mount") + " --port PORT --no-proxy-token\n"
+                   "If the managed hook returned mountRecheck.state=confirmed, skip mount and verify the website. "
+                   "Otherwise mount even if the old URL already returns 200. Check for state=applied; "
+                   "--help and a successful HTTP GET do not bind this installation. Do not repeat the hook. "
+                   "The helper installs the scoped proxy, "
                    "rewrites the cookie Path and reloads the validated route. "
                    "Read both the web server's incoming request authentication AND the package proxy header "
                    "producer. Choose explicitly: --no-proxy-token only for apps without proxy authentication, or "
@@ -63,7 +73,8 @@ def installation_runtime_hint(*, workspace, instance, installation, agent, prefi
                    "public GET works, check the missing proxy token and canonical Origin, do not edit the "
                    "origin validation policy to accept untrusted forwarded headers. Keep login protections enabled. "
                    "Do not render old nginx candidates, reload manually, or disable checks if mount is refused. "
-                   "Multiple service backends or unsupported auth are blockers, not permission to edit nginx.")
+                   "Multiple service backends or unsupported auth are blockers, not permission to edit nginx. "
+                   "For this proxy mount, append --managed-proxy to verify when supported by the installed helper.")
     hint += ("\nAfter the managed work, collect evidence in one call:\n" +
              command("verify") +
              "\nIf applicable append --local-port N --health /native-health-path and, for a website, "
@@ -150,9 +161,12 @@ class OpenClawPlatformHost:
                 "instanceChat": instance_chat, "agentBindings": bindings}}
 
     def granted_workspace(self, grant):
+        return self._native_workspace(grant.native_agent_id)
+
+    def _native_workspace(self, agent_id):
         config = self.read_config()
         agents = config.get("agents", {})
-        candidates = [agent for agent in agents.get("list", []) if agent.get("id") == grant.native_agent_id]
+        candidates = [agent for agent in agents.get("list", []) if agent.get("id") == agent_id]
         if len(candidates) != 1:
             raise APIError("RUNTIME_MISMATCH", "Authorized native Agent is missing or ambiguous")
         workspace = candidates[0].get("workspace") or agents.get("defaults", {}).get("workspace")
@@ -163,12 +177,16 @@ class OpenClawPlatformHost:
     def config_path(self):
         return self.mount / "config/openclaw.json"
 
-    def installation_site_source(self, agent, prefix):
+    def installation_site_source(self, agent, prefix, installation=None):
         from .site_mount import site_source
         registration = self.registration()
         maps = registration["hostBinding"]["pathMappings"]
         workspace = next(m["local"] for m in maps if m["native"] == "/home/node/.openclaw/workspace")
-        return site_source(self.config_path(), Path(workspace), agent, prefix)
+        try:
+            bound = self._native_workspace(agent) if installation else None
+        except (APIError, ValueError, OSError):
+            return None
+        return site_source(self.config_path(), Path(workspace), agent, prefix, installation, bound, include_origin=True)
 
     @staticmethod
     def website_retired(mount, site):

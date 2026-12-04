@@ -94,6 +94,9 @@ class InstallationStore:
             columns = {row["name"] for row in db.execute("PRAGMA table_info(agent_installations)")}
             if "repair_after" not in columns:
                 db.execute("ALTER TABLE agent_installations ADD COLUMN repair_after INTEGER NOT NULL DEFAULT 0")
+            if "verify_wait_since" not in columns:
+                db.execute("ALTER TABLE agent_installations ADD COLUMN verify_wait_since INTEGER")
+                db.execute("ALTER TABLE agent_installations ADD COLUMN verify_wait_gate TEXT")
             db.execute("""CREATE TABLE IF NOT EXISTS agent_installation_repairs (
                 instance_id TEXT NOT NULL, installation_id TEXT NOT NULL, signature TEXT NOT NULL,
                 PRIMARY KEY (instance_id, installation_id, signature)) WITHOUT ROWID""")
@@ -182,6 +185,21 @@ class InstallationStore:
                 """, (instance, installation, *dispatch))
             return dict(self._read(db, instance, installation))
 
+    def reusable_mount_from(self, instance, installation):
+        """Only the currently published website is evidence, not an arbitrary past install."""
+        with self.database._connect() as db:
+            row = db.execute("""
+                SELECT w.installation_id FROM agent_installations i
+                JOIN instance_websites w USING(instance_id, public_path, agent_binding)
+                JOIN agent_installations old ON old.instance_id=w.instance_id AND old.installation_id=w.installation_id
+                JOIN agent_installation_dispatch d ON d.instance_id=i.instance_id AND d.installation_id=i.installation_id
+                JOIN agent_installation_dispatch prior ON prior.instance_id=w.instance_id AND prior.installation_id=w.installation_id
+                WHERE i.instance_id=? AND i.installation_id=? AND i.installation_id<>old.installation_id
+                  AND old.phase='installed' AND old.package_sha256=i.package_sha256
+                  AND prior.generation=d.generation AND prior.native_agent_id=d.native_agent_id
+            """, (instance, installation)).fetchone()
+        return row[0] if row else None
+
     def record_website_baseline(self, instance, installation, baseline):
         if baseline != "absent" and (not isinstance(baseline, str) or not _DIGEST.fullmatch(baseline)):
             raise ValueError("Invalid website baseline")
@@ -212,6 +230,18 @@ class InstallationStore:
                 UPDATE agent_installations SET updated_at_utc = ?
                 WHERE instance_id = ? AND installation_id = ? AND updated_at_utc = ?
             """, (self._now(), instance, installation, observed_at))
+
+    def await_verification(self, row, gate, code, seconds):
+        """Bound a missing observation across worker restarts. Never resubmit a Chat or a hook."""
+        scope = (row["instance_id"], row["installation_id"], row["thread_id"], row["run_id"], row["repair_after"])
+        where = "WHERE instance_id=? AND installation_id=? AND thread_id=? AND run_id=? AND repair_after=? AND phase='verifying'"
+        with self.database._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE agent_installations SET verify_wait_gate=?, verify_wait_since=strftime('%s','now') "
+                       + where + " AND verify_wait_gate IS NOT ?", (gate, *scope, gate))
+            db.execute("UPDATE agent_installations SET phase='failed', error_code=?, updated_at_utc=? "
+                       + where + " AND verify_wait_gate=? AND verify_wait_since <= CAST(strftime('%s','now') AS INTEGER)-?",
+                       (code, self._now(), *scope, gate, seconds))
 
     def continue_before_hook(self, instance, installation, thread, run):
         with self.database._connect() as db:
@@ -326,7 +356,7 @@ class InstallationStore:
                     raise InstallationConflict("Public path belongs to another Agent")
             db.execute("""
                 UPDATE agent_installations SET phase = ?, thread_id = coalesce(?, thread_id),
-                    run_id = coalesce(?, run_id), error_code = ?, updated_at_utc = ?
+                    run_id = coalesce(?, run_id), error_code = ?, updated_at_utc = ?, verify_wait_gate=NULL, verify_wait_since=NULL
                 WHERE instance_id = ? AND installation_id = ?
             """, (phase, thread_id, run_id, error_code, now, instance, installation))
             return True

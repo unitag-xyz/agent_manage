@@ -55,9 +55,31 @@ def mock_response(*, status=200, body=b"", mime="text/html", encoding="identity"
 
 @unittest.skipUnless(web, "Requires the Manager server extra")
 class InstallationWebsiteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_same_release_needs_current_mount_and_valid_html(self):
+        digest = "a" * 64
+        probe = SimpleNamespace(fingerprint=AsyncMock(return_value=digest))
+        for source, accepted in (("current-managed-proxy", True), ("managed-proxy", False),
+                                 (digest, False), (None, False)):
+            self.assertEqual(await verify_installation_website(probe, "alpha", "/game/", source, digest), accepted)
+        probe.fingerprint.return_value = None
+        self.assertFalse(await verify_installation_website(probe, "alpha", "/game/", "current-managed-proxy", digest))
+
     async def test_installation_lifecycle_through_scheduler_and_independent_poll_reader(self):
+        await self._scheduler_delivery(unchanged_reinstall=False)
+
+    async def test_failed_chat_can_deliver_unchanged_site_only_after_the_current_mount(self):
+        await self._scheduler_delivery(unchanged_reinstall=True)
+
+    async def _scheduler_delivery(self, *, unchanged_reinstall):
         from tests.test_installation_dispatch import NativeFixture
         from agent_manage.core.service import Service
+
+        class ObservedNative(NativeFixture):
+            async def invoke(self, method, params):
+                result = await super().invoke(method, params)
+                if unchanged_reinstall and method == "runs.get":
+                    return {**result, "status": "failed"}
+                return result
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -66,7 +88,7 @@ class InstallationWebsiteTests(unittest.IsolatedAsyncioTestCase):
             store.accept("alpha", "setup-1", "binding-1", "a" * 64, "/game/",
                          dispatch=(generation, "native-1", ("install.md", "install.sh")))
             service = Service(root / "chat")
-            native = NativeFixture()
+            native = ObservedNative()
             service.adapters["alpha"] = native
             host = SimpleNamespace(verify_grant=AsyncMock(return_value=None), connect=AsyncMock(), config_path=lambda: root / "openclaw.json",
                                    resolve_grant_agent=AsyncMock(return_value="agent-1"))
@@ -76,6 +98,9 @@ class InstallationWebsiteTests(unittest.IsolatedAsyncioTestCase):
                                     admits=lambda instance, gen: (instance, gen) == ("alpha", generation))
             site = root / "web"
             site.mkdir()
+            page = b"ball game ready"
+            if unchanged_reinstall:
+                (site / "index.html").write_bytes(page)
             connection = Mock()
             def getresponse():
                 page = site / "index.html"
@@ -101,17 +126,23 @@ class InstallationWebsiteTests(unittest.IsolatedAsyncioTestCase):
                         receipt = root / "agent-manage/hooks/native-1.json"
                         receipt.parent.mkdir(parents=True)
                         receipt.write_text('{"installation_id":"setup-1","setup_status":"complete"}')
-                        page = b"ball game ready"
                         (site / "index.html").write_bytes(page)
                         await run_installation_batch(store, pools, client)
                         self.assertEqual(poll()["phase"], "verifying")
                         self.assertFalse(store.websites("alpha"))
-                        host.installation_site_source.return_value = hashlib.sha256(page).hexdigest()
+                        if unchanged_reinstall:
+                            host.installation_site_source.return_value = "renewed:unrelated-installation"
+                            await run_installation_batch(store, pools, client)
+                            self.assertEqual(poll()["phase"], "verifying")
+                            self.assertFalse(store.websites("alpha"))
+                        host.installation_site_source.return_value = (
+                            "current-managed-proxy" if unchanged_reinstall else hashlib.sha256(page).hexdigest())
                         await run_installation_batch(store, pools, client)
                         await run_installation_batch(store, pools, client)
                         self.assertEqual(poll()["phase"], "installed")
                         self.assertEqual([s["installation_id"] for s in store.websites("alpha")], ["setup-1"])
                         self.assertEqual(native.native_submissions, 1)
+                        host.installation_site_source.assert_called_with("native-1", "/game/", "setup-1")
                         self.assertEqual({call.args[:2] for call in connection.request.call_args_list}, {("GET", "/game/")})
             finally:
                 await service.close()

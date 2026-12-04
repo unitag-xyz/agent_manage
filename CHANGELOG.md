@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 1.0.025 - 2026-12-04
+
+- Verify managed install/start receipts independently of a failed OpenClaw
+  Chat reply. Preserve Chat failures and their diagnostic signal, and bound
+  waits for missing receipts and website delivery without rerunning hooks.
+- Accept unchanged public HTML on a same-path reinstall only when its generated
+  proxy and mount receipt match this installation. Use portable shell probes.
+- An explicit same-ZIP reinstall can now confirm a previously managed website
+  during the completed hook, without another model turn. A changed listener,
+  proxy credential, release or Host binding cannot reuse the old delivery.
+  Older mounts without saved proxy options still require an explicit mount.
+
 ## 1.0.024 - 2026-12-04
 
 - Run installation website probes on the Host through a private Unix socket.

@@ -1052,6 +1052,7 @@ class HostBindingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(("failed", "RUN_FAILED", False),
                          (saved["status"], saved["error"]["code"], saved["error"]["retryable"]))
         self.assertNotIn("private-provider-diagnostic", json.dumps(saved))
+        self.assertEqual(saved["terminalSignal"], "chat.error")
 
     async def test_native_session_observation_is_reference_counted_and_pinned_to_socket(self):
         gateway = self.service(self.registration()).adapter("one").gateway

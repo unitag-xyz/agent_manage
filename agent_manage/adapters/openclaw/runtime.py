@@ -1089,7 +1089,7 @@ class OpenClawRuntime(RuntimeAdapter):
             self.observer_releases.add(task)
             task.add_done_callback(self.observer_releases.discard)
 
-    def finish_observed_run(self, row, status, ended_at, assistant_message_id=None):
+    def finish_observed_run(self, row, status, ended_at, assistant_message_id=None, *, source):
         boundary = {"segmentId": row["data"].get("segmentId"), "status": "unverified"}
         if isinstance(assistant_message_id, str) and 0 < len(assistant_message_id) <= 256 and assistant_message_id.isprintable():
             boundary["candidateAssistantMessageId"] = assistant_message_id
@@ -1097,6 +1097,7 @@ class OpenClawRuntime(RuntimeAdapter):
                    "completedAt": ended_at, "resultBoundary": boundary}
         if status == "failed":
             changes["error"] = {"code": "RUN_FAILED", "message": "Generation failed", "retryable": False}
+            changes["terminalSignal"] = source
         current = self.store.transition_run(self.runtime_id, row["native"], **changes)
         self.release_run_observer(row["native"])
         return current
@@ -1118,7 +1119,8 @@ class OpenClawRuntime(RuntimeAdapter):
                 or outcome.get("status") not in ("ok", "error") or outcome.get("runId") != native
                 or type(outcome.get("endedAt")) is not int):
             return current
-        current = self.finish_observed_run(row, "completed" if outcome["status"] == "ok" else "failed", outcome["endedAt"])
+        current = self.finish_observed_run(row, "completed" if outcome["status"] == "ok" else "failed",
+                                           outcome["endedAt"], source="agent.wait:error" if outcome["status"] == "error" else "agent.wait:ok")
         await self.publish(self.runtime_id, current["threadId"], {"type": "run.updated", "run": current})
         return current
 
@@ -1258,7 +1260,7 @@ class OpenClawRuntime(RuntimeAdapter):
                 if terminal:
                     message = payload.get("message")
                     event_id = message.get("id") if state == "final" and isinstance(message, dict) and message.get("role") == "assistant" else None
-                    current_run = self.finish_observed_run(run, status, now_ms(), event_id)
+                    current_run = self.finish_observed_run(run, status, now_ms(), event_id, source="chat." + state)
                 elif status:
                     changes = {"status": status, "observation": "known", "resultSync": "pending"}
                     if any(current_run.get(k) != v for k, v in changes.items()):

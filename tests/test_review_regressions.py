@@ -107,6 +107,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
                                               "error": "private diagnostic"})
         data = await self.a.refresh_run_outcome(row)
         self.assertEqual((data["status"], data["completedAt"], data["error"]["code"]), ("failed", 123, "RUN_FAILED"))
+        self.assertEqual(data["terminalSignal"], "agent.wait:error")
         self.assertNotIn("private diagnostic", json.dumps(data))
         self.assertEqual(data, self.s.store.get(row["id"])["data"])
         self.assertNotIn(row["native"], self.a.run_observers)

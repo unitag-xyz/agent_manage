@@ -13,6 +13,19 @@ from scripts import installation_tools as cli
 
 
 class InstallationToolsTests(unittest.TestCase):
+    def test_verify_can_require_this_installations_managed_proxy_even_when_http_passes(self):
+        args = ["verify", "--agent", "demo", "--instance", "alpha", "--installation", "job-2",
+                "--prefix", "/demo/", "--managed-proxy"]
+        target = "agent_manage.adapters.openclaw.site_mount.site_source"
+        for source, code in [(None, 1), ("managed-proxy", 1), ("a" * 64, 1), ("current-managed-proxy", 0)]:
+            with self.subTest(source=source), patch(target, return_value=source) as inspect, \
+                 patch.object(cli, "load_before", return_value={"guards": {"/": None}}), \
+                 patch.object(cli, "verify_site", return_value={"page": {"state": "pass"}}), \
+                 redirect_stdout(StringIO()) as output:
+                self.assertEqual(cli.main(args), code)
+                self.assertEqual(json.loads(output.getvalue())["managedProxy"]["state"], "fail" if code else "pass")
+                self.assertEqual(inspect.call_args.args[-4:], ("demo", "/demo/", "job-2", str(Path.cwd())))
+
     def test_declared_client_base_is_checked_against_delivered_html(self):
         for content, expected in [(None, "fail"), ("", "fail"), ("/", "fail"), ("/other/", "fail"),
                                   ("/app", "pass"), ("/app/", "pass")]:

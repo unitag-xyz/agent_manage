@@ -138,12 +138,19 @@ def run(args):
         res = fetch_url(f"http://127.0.0.1:{args.local_port}" + path_only(args.health, absolute=True), 65536)
         checks["localHealthHttp"] = observation(res, res.status == 200 and res.body is not None)
     if args.prefix:
+        if args.managed_proxy:
+            from agent_manage.adapters.openclaw.site_mount import site_source
+            config = Path(os.environ.get("OPENCLAW_CONFIG_PATH", "/home/node/.openclaw/openclaw.json"))
+            source = site_source(config, config.parent / "workspace", args.agent, args.prefix,
+                                 args.installation, str(root))
+            checks["managedProxy"] = ({"state": "pass"} if source == "current-managed-proxy" else
+                                      {"state": "fail", "reason": "no-matching-current-mount"})
         guards = load_before(args)["guards"]
         if not isinstance(guards, dict) or len(guards) > 4 or "/" not in guards:
             raise ValueError("invalid snapshot")
         checks.update(verify_site(args.instance, args.prefix, protected=args.protected,
                                   guards=guards.items(), client_base_meta=args.client_base_meta))
-    elif args.protected or args.client_base_meta:
+    elif args.protected or args.client_base_meta or args.managed_proxy:
         raise ValueError("unexpected website options")
     return checks
 
@@ -164,6 +171,7 @@ def main(argv=None):
     verify = sub.add_parser("verify", parents=[common])
     verify.add_argument("--protected")
     verify.add_argument("--client-base-meta")
+    verify.add_argument("--managed-proxy", action="store_true")
     verify.add_argument("--local-port", type=int)
     verify.add_argument("--health")
     mount = sub.add_parser("mount", parents=[common])

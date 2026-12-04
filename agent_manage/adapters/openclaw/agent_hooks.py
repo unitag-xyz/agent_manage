@@ -162,6 +162,18 @@ def run_hook(config_path: Path, agent: str, workspace: Path, hook: str, *, dry_r
         def save_state():
             write_private_json(state_path, state)
             set_owner(state_path)
+        def completed_result(**fields):
+            if installation_id:
+                from .site_mount import recheck_mount
+                observed = state.get("mountRecheck") or {}
+                if observed.get("state") != "confirmed":
+                    observed = recheck_mount(config_path, agent, workspace, installation_id)
+                    if observed:
+                        state["mountRecheck"] = observed
+                        save_state()
+                if observed:
+                    fields["mountRecheck"] = observed
+            return {**info, **fields}
         with (state_path.with_suffix(".lock")).open("a") as lock:
             set_owner(state_path.with_suffix(".lock"))
             try:
@@ -184,7 +196,7 @@ def run_hook(config_path: Path, agent: str, workspace: Path, hook: str, *, dry_r
                 retry_start = state["repair_step"] == "start"
             elif installation_id and same_attempt:
                 if same_workspace and state.get("setup_status") == "complete":
-                    return {**info, "skipped": True, "reason": "already_installed"}
+                    return completed_result(skipped=True, reason="already_installed")
                 raise ValueError("Installation attempt already started; do not repeat its side effects")
             digest = hashlib.sha256(script.read_bytes()).hexdigest() if hook == "install" and not installation_id else None
             if hook == "install" and not installation_id and not force and same_workspace and state.get("install_status") == "complete" and state.get("install_sha256") == digest:
@@ -213,6 +225,7 @@ def run_hook(config_path: Path, agent: str, workspace: Path, hook: str, *, dry_r
                              workspace_identity=[workspace_stat.st_dev, workspace_stat.st_ino])
                 state.pop("repair_step", None)
                 state.pop("repair_signature", None)
+                state.pop("mountRecheck", None)
                 # Consume the previous failure reference under the lock before either script can run.
                 save_state()
                 for step in (("start",) if retry_start else ("install", "start")):
@@ -253,7 +266,7 @@ def run_hook(config_path: Path, agent: str, workspace: Path, hook: str, *, dry_r
                     save_state()
                 state["setup_status"] = "complete"
                 save_state()
-                return {**info, "skipped": False, **state["install_result"]}
+                return completed_result(skipped=False, **state["install_result"])
             if hook == "install":
                 state.update(workspace=str(workspace), install_status="running", installation_id=installation_id)
                 save_state()

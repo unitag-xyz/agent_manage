@@ -45,4 +45,5 @@ async def verify_installation_website(probe, instance, path, source, baseline):
     if not source or not baseline:
         return False
     digest = await probe.fingerprint(instance, path, baseline=False)
-    return bool(digest and digest != baseline and (source == "managed-proxy" or source == digest))
+    return bool(digest and (source == "current-managed-proxy" or
+                            digest != baseline and (source == "managed-proxy" or source == digest)))

@@ -118,9 +118,45 @@ before probing or resuming website orders.
 
 The Host worker makes one HTTPS GET to the canonical instance website and
 only returns a digest or an absent baseline. It never follows redirects or
-connects to private addresses. The Manager still requires a changed page,
-verified local delivery, the same container generation and the original setup
-record. A missing probe is retried in that record without creating another run.
+connects to private addresses. Static delivery needs a changed page matching
+the local index. A scripted managed proxy may serve identical HTML on reinstall
+only when the workspace, Agent, prefix, current installation's mount receipt and
+generated route all match. A successful public GET by itself is not delivery.
+
+On an explicit reinstall, the container compares the verified ZIP digest with
+the previous managed mount. After install/start succeed it checks the assigned
+workspace, unique generated location, actual workspace-owned listener, proxy
+authentication settings (including the current private token file), and active
+Nginx configuration. It tests and reloads that configuration without rewriting
+it. Only then does it refresh the mount receipt. No extra model turn, CLI flag
+or platform API is needed. A repeated managed command checks an unresolved
+mount without repeating successful scripts. The Host accepts automatic reuse
+only for the website it already verified for the same instance, Agent binding,
+native Agent, container generation, path and ZIP; it still probes the public URL.
+
+The managed command may report `mountRecheck.state=confirmed` or
+`unconfirmed`. For an unconfirmed result the existing explicit scoped mount
+is still available. Old mounts without saved options require one explicit
+mount with the updated helper; do not discover credentials by scanning an
+Agent's files. The stored options contain a relative credential file reference
+and a route digest, never the private token. The Host timeout distinguishes
+`INSTALL_MOUNT_OPTIONS_UNKNOWN`, `INSTALL_MOUNT_SCOPE_MISMATCH`,
+`INSTALL_MOUNT_RELEASE_MISMATCH`, `INSTALL_MOUNT_LISTENER_MISMATCH`,
+`INSTALL_MOUNT_CONFIG_MISMATCH` and `INSTALL_MOUNT_INGRESS_UNAVAILABLE`.
+
+For a scripted installation, a known failed Chat turn enters verification; it
+does not override the managed hook receipt or rewrite the Chat Run. A matching
+completed hook can pass verification, a repairable hook follows the normal
+repair flow, and a failed hook fails setup. A cancelled or timed-out turn is not
+eligible. A document-only installation without a website still requires a known
+completed turn. OpenClaw failed Runs record a bounded diagnostic signal
+(`terminalSignal`: `chat.error` or `agent.wait:error`), not upstream error text.
+
+After the turn, a missing receipt or unverified website is rechecked on the
+same installation for up to two minutes per verification stage. A receipt for
+a still-running hook allows up to 35 minutes for install, start and cleanup.
+The wait survives Manager restart; it does not resubmit a Chat Run. These
+limits do not apply to the initial pre-install baseline probe.
 
 The normal `add-agent` request is unchanged. The platform retry dispatcher must
 explicitly opt in and provide the pinned digest; deploying the Manager alone
@@ -210,6 +246,10 @@ one-segment prefix, the actual workspace-owned IPv4
 loopback listener port. Select `--no-proxy-token` explicitly, or provide
 `--token-header X-<name>-Proxy-Token --token-file relative/private-file`
 when the backend checks a private hop credential. Never pass its value on argv.
+Repeat the scoped mount for a new installation ID even if its website already
+answers. On helpers supporting `verify --managed-proxy`, this read-only check
+fails unless the canonical route, workspace and mount receipt belong to the
+current installation. Do not use this flag for a static website.
 Only the assigned literal routes are generated. The helper
 compares the inspect baseline, checks for collisions, tests a candidate before
 atomic replacement, and restores the previous config if reload signaling fails.

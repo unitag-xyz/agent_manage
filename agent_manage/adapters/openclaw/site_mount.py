@@ -8,11 +8,12 @@ import re
 import stat
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from typing import NamedTuple
 
 from ...core.agent_installations import normalize_public_path
 from ...file_io import atomic_write_bytes, sync_directory
-from ...path_io import local_path, read_without_links
+from ...path_io import local_path, open_without_links, read_without_links
 from .container_runtime import NGINX_CONFIG_PATH, PUBLIC_ROOT, resolve_nginx_port, validate_nginx_config, _nginx_directives
 from .install_checks import _TOKEN, route_stamp, workspace_file
 
@@ -27,19 +28,69 @@ def _mount_receipt(config, agent):
     return local_path(_assignment(config, agent).with_suffix(".mount.json"))
 
 
-def assign(config, agent, workspace, prefix):
+def _mount_options(config, agent):
+    return local_path(_assignment(config, agent).with_suffix(".mount-options.json"))
+
+
+def _release_path(config, agent):
+    return local_path(_assignment(config, agent).with_suffix(".release.json"))
+
+
+@contextmanager
+def _mount_lock(directory):
+    import fcntl
+    fd = os.open(directory / ".site-mount.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def clear_site_release(config, agent):
+    path = _release_path(config, agent)
+    if path.exists():
+        with _mount_lock(local_path(config.parent / "nginx")):
+            path.unlink(missing_ok=True)
+
+
+def assign(config, agent, workspace, prefix, *, package_digest=None, reinstall=False):
     if os.geteuid() == 0 and config.parent.stat().st_uid != 0:
         raise ValueError("website assignment must run as the instance owner")
     path = _assignment(config, agent)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    atomic_write_bytes(path, json.dumps([str(workspace.resolve()), normalize_public_path(prefix)]).encode())
+    scope = [str(workspace.resolve()), normalize_public_path(prefix)]
+    if package_digest and not re.fullmatch("[0-9a-f]{64}", package_digest):
+        raise ValueError("Invalid website release digest")
+    directory = local_path(config.parent / "nginx")
+    if not package_digest and not directory.exists():
+        # Legacy reservations do not provision ingress or enable automatic reuse.
+        _release_path(config, agent).unlink(missing_ok=True)
+        atomic_write_bytes(path, json.dumps(scope).encode())
+        return
+    directory.mkdir(exist_ok=True)
+    with _mount_lock(directory):
+        _release_path(config, agent).unlink(missing_ok=True)
+        atomic_write_bytes(path, json.dumps(scope).encode())
+        if not package_digest:
+            return
+        previous = None
+        if reinstall:
+            try:
+                old = json.loads(read_without_links(_mount_receipt(config, agent), 4096))
+            except (FileNotFoundError, ValueError):
+                old = None
+            if isinstance(old, list) and len(old) == 3 and old[:2] == scope and isinstance(old[2], str):
+                previous = old[2]
+        atomic_write_bytes(_release_path(config, agent), json.dumps({
+            "scope": scope, "digest": package_digest, "previous": previous}).encode())
 
 
-def site_source(config, workspace_root, agent, prefix):
+def site_source(config, workspace_root, agent, prefix, installation=None, expected_workspace=None, *, include_origin=False):
     """Match the assigned proxy block or the actual static index, never an agent-written marker."""
     try:
         workspace, assigned = json.loads(read_without_links(_assignment(config, agent), 4096))
         if assigned != normalize_public_path(prefix) or not isinstance(workspace, str):
+            return None
+        if expected_workspace is not None and workspace != expected_workspace:
             return None
         owner = hashlib.sha256(json.dumps([workspace, agent, assigned]).encode()).hexdigest()
         nginx = read_without_links(config.parent / "nginx/nginx.conf", 256 << 10).decode()
@@ -47,10 +98,26 @@ def site_source(config, workspace_root, agent, prefix):
                  f"{{ return 308 {assigned}$is_args$args; }}\n    location {assigned} {{\n"
                  "        proxy_pass http://127.0.0.1:")
         if block in nginx:
+            if installation is not None:
+                seal = json.loads(read_without_links(_mount_receipt(config, agent), 4096))
+                if seal != [workspace, assigned, installation]:
+                    return None
+                # Validate the entire generated block, not just its marker/first directives.
+                if remove_managed_mount(nginx, assigned, owner) == nginx:
+                    return None
+                if include_origin:
+                    try:
+                        options = json.loads(read_without_links(_mount_options(config, agent), 4096))
+                    except FileNotFoundError:
+                        options = {}  # Previously published explicit mounts have no options file.
+                    renewal = options.get("renewal")
+                    if renewal and renewal[1] == installation:
+                        return "renewed:" + renewal[0]
+                return "current-managed-proxy"
             return "managed-proxy"
         index = read_without_links(workspace_root / "public" / assigned.strip("/") / "index.html", 4 << 20)
         return hashlib.sha256(index).hexdigest() if index else None
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, RecursionError):
         return None
 
 
@@ -203,8 +270,6 @@ class UnmountPlan(NamedTuple):
 
 
 def scoped_unmount(config_path, agent, workspace, installation_id, *, apply, expected=None):
-    import fcntl
-
     assignment = _assignment(config_path, agent)
     try:
         bound, prefix = json.loads(read_without_links(assignment, 4096))
@@ -240,9 +305,7 @@ def scoped_unmount(config_path, agent, workspace, installation_id, *, apply, exp
 
     if not apply:
         return candidate()[2]
-    fd = os.open(live.parent / ".site-mount.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "r+b") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with _mount_lock(live.parent):
         before, after, plan = candidate()
         if expected is not None and plan != expected:
             raise ValueError("Website assignment changed during deletion")
@@ -272,6 +335,8 @@ def scoped_unmount(config_path, agent, workspace, installation_id, *, apply, exp
                     invoke("-s", "reload", "-c", str(live))
                 raise
         seal_path.unlink(missing_ok=True)
+        _mount_options(config_path, agent).unlink(missing_ok=True)
+        _release_path(config_path, agent).unlink(missing_ok=True)
         assignment.unlink()
         sync_directory(assignment.parent)
     return plan
@@ -302,9 +367,102 @@ def _owned_listener(workspace, port):
     return not inodes
 
 
-def apply_mount(args, before, active_config):
-    import fcntl
+def _proxy_token(workspace, name):
+    if name is None:
+        return None
+    with os.fdopen(open_without_links(workspace_file(workspace, name)), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            raise ValueError("proxy credential file must be private")
+        value = stream.read(513)
+        if len(value) > 512:
+            raise ValueError("proxy credential file exceeds the read budget")
+        return value.decode("ascii").strip()
 
+
+def _nginx_command(*parts):
+    subprocess.run(["/usr/sbin/nginx", "-p", "/tmp/nginx/", *parts], stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, check=True, timeout=5)
+
+
+def recheck_mount(cfg, agent, ws, installation):
+    """After the current hook, attest an existing release's unchanged proxy, never rewrite it."""
+    def blocked(code):
+        return {"state": "unconfirmed", "code": "INSTALL_MOUNT_" + code}
+
+    try:
+        try:
+            intent = json.loads(read_without_links(_release_path(cfg, agent), 4096))
+        except FileNotFoundError:
+            return None
+        previous, digest = intent["previous"], intent["digest"]
+        if not previous or previous == installation:
+            return None
+        if (os.geteuid() == 0 or cfg != Path.home() / ".openclaw/openclaw.json"
+                or not re.fullmatch("[A-Za-z0-9_-]{1,120}", previous)
+                or not re.fullmatch("[0-9a-f]{64}", digest)):
+            return blocked("SCOPE_MISMATCH")
+        live = local_path(NGINX_CONFIG_PATH)
+        with _mount_lock(live.parent):
+            release = json.loads(read_without_links(cfg.parent / "agent-manage/agents" / (agent + ".json"), 16 << 20))
+            if not isinstance(release, dict) or any(release.get(key) != value for key, value in (
+                    ("agent_name", agent), ("config_path", str(cfg)), ("workspace", str(ws)), ("archive_sha256", digest))):
+                return blocked("RELEASE_MISMATCH")
+            bound, prefix = json.loads(read_without_links(_assignment(cfg, agent), 4096))
+            if bound != str(ws) or normalize_public_path(prefix) != prefix or intent["scope"] != [bound, prefix]:
+                return blocked("SCOPE_MISMATCH")
+            seal = _mount_receipt(cfg, agent)
+            old = json.loads(read_without_links(seal, 4096))
+            if old not in ([bound, prefix, previous], [bound, prefix, installation]):
+                return blocked("SCOPE_MISMATCH")
+            try:
+                options = json.loads(read_without_links(_mount_options(cfg, agent), 4096))
+            except FileNotFoundError:
+                return blocked("OPTIONS_UNKNOWN")
+            owner = hashlib.sha256(json.dumps([bound, agent, prefix]).encode()).hexdigest()
+            ws_stat = ws.stat()
+            if options["owner"] != owner or options.get("workspaceIdentity") != [ws_stat.st_dev, ws_stat.st_ino]:
+                return blocked("SCOPE_MISMATCH")
+            if options.get("package") != digest:
+                return blocked("RELEASE_MISMATCH")
+            port, header, file = options["port"], options["header"], options["file"]
+            if type(port) is not int or not 1024 <= port <= 65535 or bool(header) != bool(file):
+                return blocked("CONFIG_MISMATCH")
+            def checked_ingress():
+                block = _mount_block(prefix, port, owner, header=header, token=_proxy_token(ws, file))
+                cfg_text = read_without_links(live, 256 << 10).decode()
+                if (hashlib.sha256(block.encode()).hexdigest() != options["blockHash"] or block not in cfg_text
+                        or remove_managed_mount(cfg_text, prefix, owner) == cfg_text):
+                    raise ValueError("different route")
+                validate_nginx_config(cfg_text, resolve_nginx_port(os.environ.get("UNITAG_NGINX_PORT")))
+                return cfg_text
+            config = checked_ingress()
+            if not _owned_listener(ws, port):
+                return blocked("LISTENER_MISMATCH")
+            if not _active_nginx(live):
+                return blocked("INGRESS_UNAVAILABLE")
+            if old[-1] == installation:
+                # An explicit mount may have settled, or we may have crashed after sealing it.
+                return ({"state": "confirmed", "previousInstallation": previous}
+                        if options.get("renewal") == [previous, installation] else {"state": "confirmed"})
+            _nginx_command("-t", "-c", str(live))
+            _nginx_command("-s", "reload", "-c", str(live))
+            if (config != checked_ingress() or not _owned_listener(ws, port)
+                    or json.loads(read_without_links(_release_path(cfg, agent), 4096)) != intent
+                    or json.loads(read_without_links(_assignment(cfg, agent), 4096)) != [bound, prefix]
+                    or json.loads(read_without_links(seal, 4096)) != old):
+                return blocked("CONFIG_MISMATCH")
+            options["renewal"] = [previous, installation]
+            atomic_write_bytes(_mount_options(cfg, agent), json.dumps(options).encode())
+            atomic_write_bytes(seal, json.dumps([bound, prefix, installation]).encode())
+            return {"state": "confirmed", "previousInstallation": previous}
+    except subprocess.SubprocessError:
+        return blocked("INGRESS_UNAVAILABLE")
+    except (ValueError, KeyError, TypeError, OSError, RecursionError):
+        return blocked("CONFIG_MISMATCH")
+
+
+def apply_mount(args, before, active_config):
     ws, live = Path.cwd(), local_path(NGINX_CONFIG_PATH)
     if active_config != str(live) or os.geteuid() == 0:
         raise ValueError("expected an unprivileged active container ingress")
@@ -314,16 +472,9 @@ def apply_mount(args, before, active_config):
         raise ValueError("not the assigned workspace and prefix")
     if not _owned_listener(ws, args.port):
         raise ValueError("expected this workspace's running IPv4 loopback listener")
-    token = None
-    if args.token_file:
-        file = local_path(workspace_file(ws, args.token_file))
-        if file.stat().st_uid != os.geteuid() or stat.S_IMODE(file.stat().st_mode) & 0o077:
-            raise ValueError("proxy credential file must be private")
-        token = read_without_links(file, 512).decode("ascii").strip()
+    token = _proxy_token(ws, args.token_file)
     owner = hashlib.sha256(json.dumps([str(ws), args.agent, args.prefix]).encode()).hexdigest()
-    fd = os.open(live.parent / ".site-mount.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "r+b") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with _mount_lock(live.parent):
         if json.loads(read_without_links(_assignment(cfg, args.agent), 4096)) != [str(ws), args.prefix]:
             raise ValueError("Website assignment changed before mount")
         data = read_without_links(live, 256 << 10)
@@ -336,26 +487,33 @@ def apply_mount(args, before, active_config):
         if f"# unitag-site {owner}\n" not in old and public.exists() and any(public.iterdir()):
             raise ValueError("public path already occupied")
         validate_nginx_config(new, resolve_nginx_port(os.environ.get("UNITAG_NGINX_PORT")))
-        nginx = ["/usr/sbin/nginx", "-p", "/tmp/nginx/"]
-        def invoke(*parts):
-            subprocess.run([*nginx, *parts], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           check=True, timeout=5)
         if new != old:
             with tempfile.NamedTemporaryFile(dir=live.parent) as draft:
                 draft.write(new.encode())
                 draft.flush()
-                invoke("-t", "-c", draft.name)
+                _nginx_command("-t", "-c", draft.name)
             if read_without_links(live, 256 << 10) != data:
                 raise ValueError("ingress changed before activation")
             atomic_write_bytes(live, new.encode())
         try:
-            invoke("-s", "reload", "-c", str(live))
+            _nginx_command("-s", "reload", "-c", str(live))
         except (OSError, subprocess.SubprocessError):
             if new != old and read_without_links(live, 256 << 10) == new.encode():
                 atomic_write_bytes(live, data, mode=mode)
-                invoke("-s", "reload", "-c", str(live))
+                _nginx_command("-s", "reload", "-c", str(live))
             raise
         if getattr(args, "installation", None):
+            block = _mount_block(args.prefix, args.port, owner, header=args.token_header, token=token)
+            try:
+                release = json.loads(read_without_links(_release_path(cfg, args.agent), 4096))
+            except FileNotFoundError:
+                release = {}
+            package = release.get("digest") if release.get("scope") == assignment else None
+            ws_stat = ws.stat()
+            options = {"owner": owner, "package": package, "workspaceIdentity": [ws_stat.st_dev, ws_stat.st_ino],
+                       "port": args.port, "header": args.token_header, "file": args.token_file,
+                       "blockHash": hashlib.sha256(block.encode()).hexdigest()}
+            atomic_write_bytes(_mount_options(cfg, args.agent), json.dumps(options).encode())
             atomic_write_bytes(_mount_receipt(cfg, args.agent),
                                json.dumps([str(ws), args.prefix, args.installation]).encode())
     return {"state": "applied", "prefix": args.prefix, "port": args.port}

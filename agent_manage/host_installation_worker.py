@@ -69,15 +69,22 @@ async def run_installation_batch(store, pools, probe):
                 if not pools.admits(instance, row["generation"]):
                     return
                 if row["phase"] == "verifying" and (path or "install.sh" in inputs):
+                    async def wait_for(gate, code, seconds=120):
+                        if pools.admits(instance, row["generation"]):
+                            await asyncio.to_thread(store.await_verification, row, gate, code, seconds)
                     if "install.sh" in inputs:
                         data = await _hook_receipt(pools, row)
                         if data.get("setup_status") not in ("complete", "failed", "repairable"):
+                            # A live managed hook can take 30 min plus start and cleanup.
+                            await wait_for("hook", "INSTALL_RECEIPT_TIMEOUT", 2100 if data.get("setup_status") == "running" else 120)
                             return
                         if data["setup_status"] == "repairable":
                             attempt = _repair_attempt(data)
                             if attempt is not None:
                                 await asyncio.to_thread(store.schedule_repair, instance, installation,
                                                         row["thread_id"], row["run_id"], *attempt)
+                            else:
+                                await wait_for("hook", "INSTALL_RECEIPT_INVALID")
                             return
                         succeeded = data["setup_status"] == "complete"
                         if not succeeded or not path:
@@ -86,11 +93,28 @@ async def run_installation_batch(store, pools, probe):
                                                     succeeded=succeeded)
                             return
                     host = pools.select(instance, row["generation"]).host
-                    source = await asyncio.to_thread(host.installation_site_source, row["native_agent_id"], path)
-                    if (await verify_installation_website(probe, instance, path, source, baseline)
+                    source_args = (row["native_agent_id"], path, installation if "install.sh" in inputs else None)
+                    source = await asyncio.to_thread(host.installation_site_source, *source_args)
+                    proof = source
+                    if source and source.startswith("renewed:"):
+                        prior = await asyncio.to_thread(store.reusable_mount_from, instance, installation)
+                        proof = "current-managed-proxy" if prior and source == "renewed:" + prior else None
+                    if (await verify_installation_website(probe, instance, path, proof, baseline)
+                            and source == await asyncio.to_thread(host.installation_site_source, *source_args)
                             and pools.admits(instance, row["generation"])):
                         await asyncio.to_thread(store.advance, instance, installation, "verifying",
                                                 "installed", website_verified=True, expected_repair=row["repair_after"])
+                    else:
+                        code = "INSTALL_WEBSITE_UNVERIFIED" if source else "INSTALL_ROUTE_UNVERIFIED"
+                        if source and not proof:
+                            code = "INSTALL_MOUNT_SCOPE_MISMATCH"
+                        if not source and "install.sh" in inputs and isinstance(data.get("mountRecheck"), dict):
+                            observed = data["mountRecheck"].get("code")
+                            if observed in ("INSTALL_MOUNT_SCOPE_MISMATCH", "INSTALL_MOUNT_OPTIONS_UNKNOWN",
+                                            "INSTALL_MOUNT_RELEASE_MISMATCH", "INSTALL_MOUNT_CONFIG_MISMATCH",
+                                            "INSTALL_MOUNT_LISTENER_MISMATCH", "INSTALL_MOUNT_INGRESS_UNAVAILABLE"):
+                                code = observed
+                        await wait_for("website", code)
                     return
                 if path and row["phase"] == "waitingForRuntime" and baseline is None:
                     baseline = await website_baseline(probe, instance, path)
@@ -101,10 +125,7 @@ async def run_installation_batch(store, pools, probe):
                     pools, store, instance=instance, generation=row["generation"],
                     native_agent_id=row["native_agent_id"], agent_binding=row["agent_binding"],
                 ) as dispatcher:
-                    async def repair_receipt():
-                        return _repair_attempt(await _hook_receipt(pools, row))
                     state = await dispatcher.tick(instance, installation, inputs,
-                                                  repair_receipt=repair_receipt,
                                                   hook_not_started=lambda: _hook_not_started(pools, row))
                     # Keep the internal lease alive until any Manager write it just accepted has settled.
                     if state["phase"] in ("waitingForRuntime", "dispatching"):

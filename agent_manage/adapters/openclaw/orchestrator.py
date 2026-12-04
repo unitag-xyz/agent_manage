@@ -231,7 +231,7 @@ class InstanceManagerV2(
             def install(workspace, source, result):
                 if os.environ.get("UNITAG_HOST_INSTALL_HANDOFF") == "1":
                     result["installationHandoff"] = self._install_agent_hooks(
-                        [], [name], [workspace], package_dirs=[source])
+                        [], [name], [workspace], package_dirs=[source], reinstall_digest=digest)
                 elif "install.sh" in installation_inputs(source):
                     result["install"] = run_hook(self.config_path, name, workspace, "install", force=True)
                 return result
@@ -249,14 +249,15 @@ class InstanceManagerV2(
                 self._run_timed_rollback_step(
                     steps, lambda item=item: self._safe_delete_agent(str(item["agent_name"])))
 
-    def _configure_instance_workspace(self, steps, agent_names, workspaces, *, quality: str, base_url: str | None, package_dirs=None):
+    def _configure_instance_workspace(self, steps, agent_names, workspaces, *, quality: str, base_url: str | None,
+                                      package_dirs=None, archive_paths=None):
         self._run_timed_step(steps, "config.configure_tools",
                              lambda: self._configure_config_tools(agent_names))
         self._run_timed_step(steps, "workspace.configure_image_generation",
                              lambda: self._configure_workspace_defaults(workspaces, quality=quality, base_url=base_url))
         if getattr(self, "_defer_agent_hooks", False):
             return []
-        pending = self._install_agent_hooks(steps, agent_names, workspaces, package_dirs=package_dirs)
+        pending = self._install_agent_hooks(steps, agent_names, workspaces, package_dirs=package_dirs, archive_paths=archive_paths)
         if (self.container_runtime and self.config_path == Path(self.CONTAINER_OPENCLAW_ROOT) / "openclaw.json"
                 and os.environ.get("UNITAG_AGENT_HOOKS_DEFER") != "1"
                 and os.environ.get("UNITAG_AGENT_MANAGER_ACTIVATION_MODE") != "fly"):
@@ -264,12 +265,14 @@ class InstanceManagerV2(
                 Path(self.CONTAINER_PUBLIC_DELIVERY_ROOT), base_url, dry_run=self.runner.dry_run))
         return pending
 
-    def _install_agent_hooks(self, steps, agent_names, workspaces, *, package_dirs=None):
+    def _install_agent_hooks(self, steps, agent_names, workspaces, *, package_dirs=None, archive_paths=None, reinstall_digest=None):
         # Docker build has no buyer credentials. Configure/activate runs hooks later.
         if os.environ.get("UNITAG_AGENT_HOOKS_DEFER") == "1":
             return []
         if package_dirs is not None and os.environ.get("UNITAG_HOST_INSTALL_HANDOFF") == "1":
+            from .site_mount import assign, clear_site_release
             pending = []
+            digests = {}
             for name, package, workspace in zip(agent_names, package_dirs, workspaces, strict=True):
                 inputs = installation_inputs(package)
                 if installation_inputs(workspace) != inputs:
@@ -290,9 +293,18 @@ class InstanceManagerV2(
                         path = f"/{identify}/"
                     if path is not None:
                         item["publicPath"] = normalize_public_path(path)
-                        from .site_mount import assign
-                        assign(self.config_path, name, workspace, item["publicPath"])
+                        archive = (archive_paths or {}).get(name)
+                        if archive and archive not in digests:
+                            with os.fdopen(open_without_links(archive.absolute()), "rb") as stream:
+                                digests[archive] = _sha256_stream(stream).hex()
+                        assign(self.config_path, name, workspace, item["publicPath"],
+                               package_digest=reinstall_digest or digests.get(archive),
+                               reinstall=reinstall_digest is not None)
+                    else:
+                        clear_site_release(self.config_path, name)
                     pending.append(item)
+                else:
+                    clear_site_release(self.config_path, name)
             return pending
         results = []
         for name, workspace in zip(agent_names, workspaces):
@@ -466,10 +478,12 @@ class InstanceManagerV2(
                     lambda: self._configure_gateway_auth(gateway_token),
                 )
 
+            site_agents = [agent_name, *[str(item["agent_name"]) for item in additional_agents]]
             pending_hooks = self._configure_instance_workspace(
-                steps, [agent_name, *[str(item["agent_name"]) for item in additional_agents]],
+                steps, site_agents,
                 [workspace, *[Path(str(item["workspace"])) for item in additional_agents]],
                 quality=image_quality, base_url=public_base_url,
+                archive_paths=dict.fromkeys(site_agents, archive_path),
                 package_dirs=[template_dir, *[Path(str(spec["template_dir"])) for spec in additional_specs]])
 
             return {
@@ -889,6 +903,7 @@ class InstanceManagerV2(
                 hook_results = self._install_agent_hooks(
                     steps, [item["agent_name"] for item in agent_results],
                     [Path(item["workspace"]) for item in agent_results],
+                    archive_paths={item["agent_name"]: Path(item["archive_path"]) for item in agent_results},
                     package_dirs=[Path(item["template_dir"]) for item in agent_results])
 
                 return {
