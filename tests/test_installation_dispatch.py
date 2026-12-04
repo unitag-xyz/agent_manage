@@ -161,43 +161,35 @@ class InstallationDispatcherTests(unittest.IsolatedAsyncioTestCase):
                                             native_agent_id="native-1", agent_binding="binding-1") as dispatcher:
             await dispatcher.tick("alpha", "setup-1", self.inputs)
         message, = chat.messages
-        for expected in ("instanceIdentify: alpha", workspace, "installation_env.py", "Docker socket", "systemctl",
-                         "/tmp/nginx/fallback-nginx.conf", "Chromium", "Do not use Bash PIPESTATUS in sh",
-                         "install.md", "agent-install --if-needed --installation-id setup-1 --agent native-1",
-                         "official", "deepseek-v4-flash", "401", "its own model client", "OpenClaw",
-                         "${VAR}", "SecretRef", "command -v node",
-                         "nginx", "https://alpha.dola.site/ball-game/"):
+        for expected in ("instanceIdentify: alpha", workspace, "Docker socket", "install.md",
+                         "agent-install --if-needed --installation-id setup-1 --agent native-1",
+                         "installationId: setup-1", "publicPath: /ball-game/", "https://alpha.dola.site/ball-game/",
+                         "read only", "fallback steps", "end the turn", "or write memory",
+                         "Compatibility fallback only if the package has no app-model setup",
+                         "exact model 'deepseek-v4-flash'",
+                         "--port PORT --token-header NAME --token-file FILE", "--no-proxy-token",
+                         "Static sites:", "without --managed-proxy", "mountRecheck", "Do not fabricate", "host"):
             self.assertIn(expected, message)
-        self.assertNotIn(str(self.root), message)
-        self.assertNotIn("other-workspace", message)
-        self.assertIn("installation_tools.py mount", message)
-        self.assertIn("--port PORT --token-header NAME --token-file FILE", message)
-        self.assertIn("--port PORT --no-proxy-token", message)
-        self.assertIn("--managed-proxy", message)
-        self.assertIn("Never replace the server's default location", message)
-        for stage in ("inspect", "check-change", "verify"):
+        for absent in (str(self.root), "other-workspace", "check-change", "PIPESTATUS", "Chromium",
+                       "Set-Cookie", "real reply", "CALL SITES", "--resume-after", "--nonce",
+                       "--protected", "real login", "ziwei"):
+            self.assertNotIn(absent, message)
+        for stage in ("inspect", "mount", "verify"):
             scoped = f"installation_tools.py {stage} --instance alpha --installation setup-1 --agent native-1 --prefix /ball-game/"
             self.assertEqual(message.count(scoped), 1)
-        self.assertNotIn("--nonce", message)
-        self.assertNotIn("cmp ", message)
+        # Include explicit coordinates, stop-on-success, and the legacy model fallback.
+        self.assertLess(len(message), 3700)
 
-    def test_website_acceptance_uses_literal_nested_urls_for_anonymous_checks(self):
+    def test_site_prompt_without_runtime_hint_does_not_invent_a_mount_tool(self):
         from agent_manage.core.installation_prompt import installation_prompt
-        page = "https://alpha.dola.site/apps/game/"
         for attempt in (0, 1):
             message = installation_prompt("alpha", "setup-1", "native-1", ["install.sh"],
                                           repair_after=attempt, public_path="/apps/game")
-            self.assertIn(page, message)
-            self.assertNotIn("PROOF=", message)
-            self.assertIn("Path=/apps/game/", message)
-            self.assertIn("Set-Cookie", message)
-            self.assertIn("without cookies or redirects", message)
-            self.assertNotIn("cmp ", message)
-            self.assertIn("private health path", message)
-            self.assertIn("before the first managed hook", message)
-            self.assertIn("relative to the public prefix", message)
+            self.assertIn("https://alpha.dola.site/apps/game/", message)
+            self.assertNotIn("installation_tools.py", message)
+            self.assertNotIn("install.md", message)
             self.assertNotIn("ziwei", message)
-            self.assertNotIn("https://alpha.dola.site/installation-", message)
+            self.assertEqual("--resume-after 1" in message, attempt == 1)
 
     async def test_docs_only_and_script_only_instructions_do_not_create_extra_deliverables(self):
         for index, inputs in enumerate((["install.md"], ["install.sh"])):
@@ -211,7 +203,7 @@ class InstallationDispatcherTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(absent, message)
             self.assertIn("Only if the application requires a model", message)
             self.assertEqual("agent-install --if-needed" in message, inputs == ["install.sh"])
-            self.assertEqual("--resume-after" in message, inputs == ["install.sh"])
+            self.assertNotIn("--resume-after", message)
 
     async def test_post_turn_repair_survives_restart_without_a_second_thread_or_duplicate_run(self):
         from contextlib import asynccontextmanager
@@ -381,7 +373,7 @@ class InstallationDispatcherTests(unittest.IsolatedAsyncioTestCase):
                         with case.assertRaises(HookError):
                             run_hook(config, "main", workspace, "install", installation_id="repair")
                     else:
-                        case.assertIn("last failed hook attempt was 1", params["message"])
+                        case.assertIn("--resume-after 1", params["message"])
                         (workspace / "dependency").touch()  # Deterministic stand-in for the Agent's diagnosis and fix.
                         run_hook(config, "main", workspace, "install", installation_id="repair", resume_after=1)
                     return {"runId": f"run-{len(submissions)}", "threadId": "thread-1"}

@@ -117,6 +117,8 @@ def build_parser():
     install_agent.add_argument("--agent", required=True)
     install_agent.add_argument("--if-needed", action="store_true")
     install_agent.add_argument("--installation-id")
+    install_agent.add_argument("--local-service", action="store_true",
+                               help="Pass --local only to a managed install.sh that documents this option")
     recovery = install_agent.add_mutually_exclusive_group()
     recovery.add_argument("--resume-after", type=int, metavar="FAILED_ATTEMPT")
     recovery.add_argument("--blocked-after", type=int, metavar="FAILED_ATTEMPT")
@@ -300,6 +302,10 @@ def _main(argv: Optional[List[str]] = None) -> int:
             if args.installation_id and not args.if_needed:
                 raise ValueError("--installation-id requires --if-needed")
             repair = {key: getattr(args, key) for key in ("resume_after", "blocked_after") if getattr(args, key) is not None}
+            if args.local_service:
+                if not args.installation_id:
+                    raise ValueError("--local-service requires --if-needed and --installation-id")
+                repair["local_service"] = True
             if repair and not args.installation_id:
                 raise ValueError("Recovery requires --if-needed and --installation-id")
             print_json(_success_response(execute(args.agent, if_needed=True, installation_id=args.installation_id, **repair)

@@ -76,7 +76,7 @@ def inspect_package(root):
 _TOKEN = re.compile(r"""\s+|\#[^\r\n]*|[{};]|(?:[^\s#{};'"\\]|\\[\s\S]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')+""")
 
 
-def route_stamp(config, prefix):
+def route_stamp(config, prefix, *, owned_spans=None):
     """Fingerprint everything except literal assigned locations directly in http/server.
 
     A conservative structural comparison, not an nginx parser or a syntax/security approval.
@@ -86,6 +86,7 @@ def route_stamp(config, prefix):
     if len(config) > 256 * 1024 or "${" in config:
         raise ValueError("unsupported config")
     stack, pending, protected, skip_depth, end, servers = [], [], [], 0, 0, 0
+    directive_start = owned_start = 0
     for match in _TOKEN.finditer(config):
         if match.start() != end:
             raise ValueError("unsupported config")
@@ -105,6 +106,7 @@ def route_stamp(config, prefix):
                                 or loc == ["=", prefix.rstrip("/")])
             if owned:
                 skip_depth = len(stack) + 1
+                owned_start = directive_start
             if not skip_depth:
                 protected.append(["block", *pending])
             if stack == [("http",)] and pending == ["server"]:
@@ -117,6 +119,8 @@ def route_stamp(config, prefix):
             if not skip_depth:
                 protected.append(["end"])
             if skip_depth == len(stack):
+                if owned_spans is not None:
+                    owned_spans.append((owned_start, match.end()))
                 skip_depth = 0
             stack.pop()
         elif token == ";":
@@ -126,6 +130,8 @@ def route_stamp(config, prefix):
                 protected.append(["directive", *pending])
             pending = []
         else:
+            if not pending:
+                directive_start = match.start()
             pending.append(token)
     if end != len(config) or pending or stack or servers != 1:
         raise ValueError("unsupported config")

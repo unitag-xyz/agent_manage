@@ -95,6 +95,21 @@ class AgentHooksTest(unittest.TestCase):
         self.assertEqual((self.workspace / 'calls').read_text(), 'install\nstart\nfixed\n')
         self.assertEqual(json.loads(self.state.read_text())['setup_status'], 'complete')
 
+    def test_local_service_only_passes_local_to_managed_install_and_remembers_on_repair(self):
+        self.script('install', 'echo "$#:$1" >> args; test -f ready')
+        self.script('start', 'echo "start:$#" >> args')
+        cmd = ['--config-path', str(self.config), 'agent-install', '--agent', 'demo']
+        with redirect_stdout(io.StringIO()):
+            self.assertNotEqual(main(cmd + ['--local-service']), 0)
+            self.assertFalse((self.workspace / 'args').exists())
+            managed = cmd + ['--installation-id', 'a', '--if-needed']
+            self.assertNotEqual(main(managed + ['--local-service']), 0)
+            (self.workspace / 'ready').touch()
+            self.assertEqual(main(managed + ['--resume-after', '1']), 0)
+            self.assertEqual(main(managed), 0)
+            self.assertEqual(main(cmd + ['--if-needed', '--installation-id', 'b']), 0)
+        self.assertEqual((self.workspace / 'args').read_text(), '1:--local\n1:--local\nstart:0\n0:\nstart:0\n')
+
     def test_scoped_repair_after_diagnosis_and_stale_or_duplicate_receipt(self):
         self.script('install', 'test -f checkpoint || echo once >> calls; touch checkpoint; test -f dependency')
         def execute(id='order-1', **kwargs):

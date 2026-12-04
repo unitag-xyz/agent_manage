@@ -53,13 +53,14 @@ def _redact(text, secrets):
                   r"\1[REDACTED]", text)
 
 
-def _execute(script, workspace, env, timeout, secrets, cancel=None, identity=None):
+def _execute(script, workspace, env, timeout, secrets, cancel=None, identity=None, *, script_args=()):
     """Bounded output and process-group timeout; detached children cannot hold stdout open."""
     retain_limit = OUTPUT_LIMIT + max((len(s.encode("utf-8")) for s in secrets), default=0)
     tails = {"stdout": bytearray(), "stderr": bytearray()}
     totals = {"stdout": 0, "stderr": 0}
+    argv = ["bash", str(script), *script_args]
     with selectors.DefaultSelector() as selector:
-        process = subprocess.Popen(["bash", str(script)], cwd=workspace, env=env,
+        process = subprocess.Popen(argv, cwd=workspace, env=env,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    start_new_session=True, **(identity or {}))
         for name in tails:
@@ -123,12 +124,15 @@ def _execute(script, workspace, env, timeout, secrets, cancel=None, identity=Non
     if timed_out:
         output["stderr"] += f"\nHook timed out after {timeout} seconds"
     code = 124 if timed_out else 130 if cancel is not None and cancel.is_set() else process.returncode
-    return CommandResult(["bash", str(script)], f"bash {script}", code, **output, timed_out=timed_out)
+    return CommandResult(argv, " ".join(argv), code, **output, timed_out=timed_out)
 
 
 def run_hook(config_path: Path, agent: str, workspace: Path, hook: str, *, dry_run=False,
-             force=False, timeout=None, cancel=None, installation_id=None, resume_after=None, blocked_after=None):
+             force=False, timeout=None, cancel=None, installation_id=None, resume_after=None, blocked_after=None,
+             local_service=False):
     validate_safe_name(agent, "agent_name")
+    if local_service and not installation_id:
+        raise ValueError("Private service mode requires a managed installation")
     if installation_id is not None and (hook != "install" or force or not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", installation_id)):
         raise ValueError("Invalid installation attempt")
     if hook not in ("install", "start"):
@@ -184,6 +188,12 @@ def run_hook(config_path: Path, agent: str, workspace: Path, hook: str, *, dry_r
                 state = json.loads(state_path.read_text())
             same_workspace = state.get("workspace") == str(workspace)
             same_attempt = installation_id is None or installation_id == state.get("installation_id")
+            if installation_id and same_attempt and same_workspace:
+                previous_local = state.get("local_service") is True
+                if local_service and not previous_local and not (
+                        resume_after is not None and state.get("repair_step") == "install"):
+                    raise ValueError("Cannot change service mode after install.sh has run successfully or without a repair")
+                local_service = local_service or previous_local
             retry_start = False
             if repair:
                 if not (same_workspace and same_attempt and state.get("setup_status") == "repairable"
@@ -221,7 +231,7 @@ def run_hook(config_path: Path, agent: str, workspace: Path, hook: str, *, dry_r
                 attempt = resume_after + 1 if repair else 1
                 workspace_stat = workspace.stat()
                 state.update(workspace=str(workspace), setup_attempt=attempt, setup_status="running",
-                             installation_id=installation_id,
+                             installation_id=installation_id, local_service=local_service,
                              workspace_identity=[workspace_stat.st_dev, workspace_stat.st_ino])
                 state.pop("repair_step", None)
                 state.pop("repair_signature", None)
@@ -241,7 +251,8 @@ def run_hook(config_path: Path, agent: str, workspace: Path, hook: str, *, dry_r
                     try:
                         step_digest = hashlib.sha256(target.read_bytes()).hexdigest()
                         outcome = _execute(target, workspace, env, (timeout or INSTALL_TIMEOUT) if step == "install" else START_TIMEOUT,
-                                           secrets, cancel, identity)
+                                           secrets, cancel, identity, **({"script_args": ("--local",)}
+                                           if step == "install" and local_service else {}))
                     except Exception:
                         state["setup_status"] = "failed"
                         save_state()

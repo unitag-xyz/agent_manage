@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT))
 
 from scripts.installation_env import PERSISTENT, runtime_facts
 from agent_manage.adapters.openclaw.install_checks import inspect_package, route_stamp, syntax_check, workspace_file
+from agent_manage.adapters.openclaw.site_mount import MountError
 from agent_manage.core.agent_installations import normalize_public_path
 from agent_manage.core.instance_profiles import _validate_id
 from agent_manage.install_http_probe import fetch_url, fingerprint, observation, path_only, verify_site
@@ -92,13 +93,16 @@ def run(args):
             raise ValueError("invalid service")
         if bool(args.token_header) != bool(args.token_file):
             raise ValueError("proxy authentication needs both a header and a private file")
+        if args.replace_route_sha256 is not None and (
+                not args.token_file or not re.fullmatch(r"[0-9a-f]{64}", args.replace_route_sha256)):
+            raise ValueError("legacy route replacement requires a digest and private proxy authentication")
         if receipt(args).get("hook") != "complete":
             return {"state": "fail", "reason": "no-matching-complete-hook"}
         return apply_mount(args, load_before(args), (nginx_master(Path("/proc")) or {}).get("config"))
     if args.command == "inspect":
         facts = runtime_facts()
         result = {"runtime": facts, "package": inspect_package(root), "receipt": receipt(args),
-                  "hookArguments": ["--if-needed", "--installation-id", "--agent"],
+                  "hookArguments": ["--if-needed", "--installation-id", "--agent", "--local-service"],
                   "repairArguments": ["--resume-after", "--blocked-after"]}
         if (args.neighbour and not args.prefix) or len(args.neighbour) > 3:
             raise ValueError("unexpected neighbours")
@@ -180,9 +184,13 @@ def main(argv=None):
     transport_auth.add_argument("--no-proxy-token", action="store_true")
     transport_auth.add_argument("--token-header")
     mount.add_argument("--token-file")
+    mount.add_argument("--replace-route-sha256")
     args = parser.parse_args(argv)
     try:
         result = run(args)
+    except MountError as exc:
+        print(json.dumps({"error": exc.code}))
+        return 2
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         print(json.dumps({"error": "INVALID_OR_UNREADABLE_INPUT"}))
         return 2

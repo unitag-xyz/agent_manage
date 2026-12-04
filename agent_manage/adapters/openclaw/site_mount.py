@@ -18,6 +18,14 @@ from .container_runtime import NGINX_CONFIG_PATH, PUBLIC_ROOT, resolve_nginx_por
 from .install_checks import _TOKEN, route_stamp, workspace_file
 
 
+class MountError(ValueError):
+    """A fixed diagnostic code safe to return to an installation session."""
+
+    def __init__(self, code, message=None):
+        self.code = code
+        super().__init__(message or code)
+
+
 def _assignment(config, agent):
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", agent):
         raise ValueError("invalid agent")
@@ -130,7 +138,7 @@ def _mount_block(prefix, port, owner, *, header=None, token=None):
     if header is not None or token is not None:
         if (not re.fullmatch(r"X-[A-Za-z0-9-]{1,40}-Proxy-Token", header or "", re.I)
                 or not re.fullmatch(r"[A-Za-z0-9_-]{16,256}", token or "")):
-            raise ValueError("unsupported proxy authentication")
+            raise MountError("PROXY_CREDENTIAL_FORMAT_INVALID", "unsupported proxy authentication")
         secret = f"        proxy_set_header {header} {token};\n"
     return (f"# unitag-site {owner}\n"
              f"    location = {prefix.rstrip('/')} {{ return 308 {prefix}$is_args$args; }}\n"
@@ -160,8 +168,39 @@ def render_mount(config, prefix, port, owner, *, header=None, token=None):
         return config
     result = original[:root] + block + original[root:]
     if route_stamp(result, prefix) != before:
-        raise ValueError("unrelated routes changed")
+        raise MountError("OUTSIDE_ROUTES_CHANGED", "unrelated routes changed")
     return result
+
+
+def _replace_legacy_routes(config, prefix, port, header, token, expected):
+    # Exact-snapshot CAS plus proof the legacy proxy points to this workspace's
+    # already verified listener and uses this workspace's private credential.
+    spans = []
+    before = route_stamp(config, prefix, owned_spans=spans)
+    if len(spans) != 2 or not header or not token:
+        raise MountError("LEGACY_ROUTE_OWNERSHIP_UNVERIFIED")
+    (start, redirect_end), (proxy_start, end) = spans
+    if config[redirect_end:proxy_start].strip():
+        raise MountError("LEGACY_ROUTE_OWNERSHIP_UNVERIFIED")
+    redirect = config[start:redirect_end]
+    proxy = config[proxy_start:end]
+    if (not re.fullmatch(r"location\s+=\s+" + re.escape(prefix.rstrip("/")) +
+                         r"\s*\{\s*(?:absolute_redirect\s+off;\s*)?return\s+308\s+" +
+                         re.escape(prefix + "$is_args$args") + r";\s*\}", redirect)
+            or not re.match(r"location\s+(?:\^~\s+)?" + re.escape(prefix) + r"\s*\{", proxy)
+            or proxy.count("{") != 1 or proxy.count("}") != 1):
+        raise MountError("LEGACY_ROUTE_OWNERSHIP_UNVERIFIED")
+    directives = _nginx_directives(proxy)
+    targets = [args for key, args in directives if key == "proxy_pass"]
+    tokens = [args[1:] for key, args in directives
+              if key == "proxy_set_header" and args and args[0].lower() == header.lower()]
+    if (targets != [(f"http://127.0.0.1:{port}/",)] or tokens != [(token,)]
+            or hashlib.sha256(config[start:end].encode()).hexdigest() != expected):
+        raise MountError("LEGACY_ROUTE_OWNERSHIP_UNVERIFIED")
+    remaining = config[:start] + config[end:]
+    if route_stamp(remaining, prefix) != before:
+        raise MountError("OUTSIDE_ROUTES_CHANGED")
+    return remaining
 
 
 def _mount_insertion_point(original, prefix, *, require_static_default=False):
@@ -179,7 +218,7 @@ def _mount_insertion_point(original, prefix, *, require_static_default=False):
             if stack == [("http",), ("server",)] and words[:1] == ["location"]:
                 if words == ["location", "/"]:
                     if root is not None:
-                        raise ValueError("ambiguous default route")
+                        raise MountError("DEFAULT_ROUTE_AMBIGUOUS", "ambiguous default route")
                     root = statement[0][0]
                 elif words == ["location", "~", r"/\."]:
                     pass  # Standard container hidden-file protection.
@@ -188,7 +227,7 @@ def _mount_insertion_point(original, prefix, *, require_static_default=False):
                     if (words[1:-1] not in ([], ["="], ["^~"])
                             or not re.fullmatch(r"/[A-Za-z0-9_./-]+", path)
                             or path.startswith(prefix) or prefix.startswith(path)):
-                        raise ValueError("conflicting or unsupported existing route")
+                        raise MountError("ROUTE_CONFLICT", "conflicting or unsupported existing route")
             stack.append(tuple(words))
             statement = []
         elif token_text == "}":
@@ -204,7 +243,7 @@ def _mount_insertion_point(original, prefix, *, require_static_default=False):
         else:
             statement.append((match.start(), token_text))
     if root is None:
-        raise ValueError("no default route")
+        raise MountError("DEFAULT_ROUTE_MISSING", "no default route")
     return root
 
 
@@ -465,35 +504,50 @@ def recheck_mount(cfg, agent, ws, installation):
 def apply_mount(args, before, active_config):
     ws, live = Path.cwd(), local_path(NGINX_CONFIG_PATH)
     if active_config != str(live) or os.geteuid() == 0:
-        raise ValueError("expected an unprivileged active container ingress")
+        raise MountError("ACTIVE_INGRESS_REQUIRED", "expected an unprivileged active container ingress")
     cfg = Path.home() / ".openclaw/openclaw.json"
-    assignment = json.loads(read_without_links(_assignment(cfg, args.agent), 4096))
+    try:
+        assignment = json.loads(read_without_links(_assignment(cfg, args.agent), 4096))
+    except FileNotFoundError as exc:
+        raise MountError("ASSIGNMENT_MISSING") from exc
     if assignment != [str(ws), args.prefix]:
-        raise ValueError("not the assigned workspace and prefix")
+        raise MountError("ASSIGNMENT_MISMATCH", "not the assigned workspace and prefix")
     if not _owned_listener(ws, args.port):
-        raise ValueError("expected this workspace's running IPv4 loopback listener")
-    token = _proxy_token(ws, args.token_file)
+        raise MountError("WORKSPACE_LISTENER_MISMATCH", "expected this workspace's running IPv4 loopback listener")
+    try:
+        token = _proxy_token(ws, args.token_file)
+    except (OSError, ValueError) as exc:
+        raise MountError("PRIVATE_TOKEN_FILE_INVALID") from exc
     owner = hashlib.sha256(json.dumps([str(ws), args.agent, args.prefix]).encode()).hexdigest()
     with _mount_lock(live.parent):
         if json.loads(read_without_links(_assignment(cfg, args.agent), 4096)) != [str(ws), args.prefix]:
-            raise ValueError("Website assignment changed before mount")
+            raise MountError("ASSIGNMENT_CHANGED", "Website assignment changed before mount")
         data = read_without_links(live, 256 << 10)
         old = data.decode()
         mode = stat.S_IMODE(live.stat().st_mode)
-        if route_stamp(old, args.prefix) != before.get("outsideRoutes"):
-            raise ValueError("outside routes changed since inspect")
-        new = render_mount(old, args.prefix, args.port, owner, header=args.token_header, token=token)
+        if not before.get("outsideRoutes"):
+            raise MountError("ROUTE_BASELINE_MISSING")
+        if route_stamp(old, args.prefix) != before["outsideRoutes"]:
+            raise MountError("OUTSIDE_ROUTES_CHANGED", "outside routes changed since inspect")
+        source = old
+        previous_hash = getattr(args, "replace_route_sha256", None)
+        if previous_hash and f"# unitag-site {owner}\n" not in old:
+            source = _replace_legacy_routes(old, args.prefix, args.port, args.token_header, token, previous_hash)
+        new = render_mount(source, args.prefix, args.port, owner, header=args.token_header, token=token)
         public = local_path(PUBLIC_ROOT / args.prefix.strip("/"))
         if f"# unitag-site {owner}\n" not in old and public.exists() and any(public.iterdir()):
-            raise ValueError("public path already occupied")
+            raise MountError("PUBLIC_PATH_OCCUPIED", "public path already occupied")
         validate_nginx_config(new, resolve_nginx_port(os.environ.get("UNITAG_NGINX_PORT")))
         if new != old:
             with tempfile.NamedTemporaryFile(dir=live.parent) as draft:
                 draft.write(new.encode())
                 draft.flush()
-                _nginx_command("-t", "-c", draft.name)
+                try:
+                    _nginx_command("-t", "-c", draft.name)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    raise MountError("NGINX_CONFIG_TEST_FAILED") from exc
             if read_without_links(live, 256 << 10) != data:
-                raise ValueError("ingress changed before activation")
+                raise MountError("INGRESS_CHANGED", "ingress changed before activation")
             atomic_write_bytes(live, new.encode())
         try:
             _nginx_command("-s", "reload", "-c", str(live))

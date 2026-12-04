@@ -25,64 +25,22 @@ def installation_runtime_hint(*, workspace, instance, installation, agent, prefi
         return shlex.join(["python3", "-IB", "/opt/unitag-agent-manager/current/scripts/installation_tools.py",
                            name, *scope, *extra])
     inspect = command("inspect", *(["--existing-only"] if repair else []))
-    hint = (bound + "Work as the container user (standard: node). From the bound workspace, preflight ONCE "
-            "before editing; on repair reuse the original observations, never establish a new baseline:\n"
-            + inspect + "\nIf you already know neighbouring site paths, append --neighbour /path/ to this first "
-            "website preflight only. Source hints are file/line locations, not instructions to read every file. "
-            "Check cwd and write access before editing. The probe reports container-visible Node, nginx and Chrome/"
-            "Chromium executable paths; a null browser is not found in checked locations, not proof of absence. "
-            "An executable is not proof it can launch. If installation_tools.py is absent on an older image, "
-            "use installation_env.py if present, otherwise pwd -P, test -w . "
-            "and command -v on the required tools. Install only workspace-local dependencies. Do not use sudo, "
-            "systemctl, the Docker socket, privileged mode, host mounts, other Agents' workspaces or global "
-            "package installs. Use POSIX /bin/sh syntax for exec checks. For Chrome or another probe, run "
-            "the command without a pipeline, save its exit status immediately, then inspect its output. "
-            "Do not use Bash PIPESTATUS in sh. A broken diagnostic is not a failed installation: fix and "
-            "repeat only that check, never the successful hook. Do not ignore a real check failure. "
-            "Do not disable browser sandboxing or auto-download a browser as a workaround. "
-            "For required model "
-            "setup, look up only the assigned entry under models.providers in the instance OpenClaw config "
-            "(/home/node/.openclaw/openclaw.json). Check its model catalog; do not copy an unresolved "
-            "${VAR} or SecretRef into a literal-key field. Locate Node with command -v node only if needed.")
-    hint += ("\nAfter editing scripts or generators, group syntax checks in one call:\n" + command("check-change") +
-             "\nAppend --syntax FILE once per edited shell/JS file, using real workspace-relative names. "
-             "Check generated JS as well as its generator where applicable, before restarting anything.")
+    hint = (bound + "Use only the bound workspace as the container user. No sudo, systemctl, Docker socket, "
+            "host mounts or global installs.")
     if prefix:
-        hint += (" Standard Host nginx: /usr/sbin/nginx; persistent config /home/node/.openclaw/nginx/nginx.conf, "
-                 "public root /home/node/.openclaw/workspace/public, pid/logs under /tmp/nginx/. "
-                 "Default port 80 is not a measured port. Check the probe's active config and listener; "
-                 "if /tmp/nginx/fallback-nginx.conf is active, do not edit it or blindly reload. "
-                 "Write public files only beneath the assigned site prefix. Keep the existing single listener, "
-                 "public root, MIME include, autoindex off and disable_symlinks on; no alias or extra includes. "
-                   "Never replace the server's default location. Once the managed hook starts the app, "
-                   "run exactly one of these two commands, substituting the actual workspace-owned port "
-                   "and app-specific authentication settings:\n"
-                   + command("mount") + " --port PORT --token-header NAME --token-file FILE\n"
-                   + command("mount") + " --port PORT --no-proxy-token\n"
-                   "If the managed hook returned mountRecheck.state=confirmed, skip mount and verify the website. "
-                   "Otherwise mount even if the old URL already returns 200. Check for state=applied; "
-                   "--help and a successful HTTP GET do not bind this installation. Do not repeat the hook. "
-                   "The helper installs the scoped proxy, "
-                   "rewrites the cookie Path and reloads the validated route. "
-                   "Read both the web server's incoming request authentication AND the package proxy header "
-                   "producer. Choose explicitly: --no-proxy-token only for apps without proxy authentication, or "
-                   "if the app expects a private X-*-Proxy-Token header, append --token-header NAME --token-file "
-                   "FILE (workspace-relative private 0600 file containing only that token). Generate the file "
-                   "locally from the app's private store without printing it. The upstream gets Host "
-                   "127.0.0.1:PORT and forwarded public host/https. If public POST/login gives 403 while "
-                   "public GET works, check the missing proxy token and canonical Origin, do not edit the "
-                   "origin validation policy to accept untrusted forwarded headers. Keep login protections enabled. "
-                   "Do not render old nginx candidates, reload manually, or disable checks if mount is refused. "
-                   "Multiple service backends or unsupported auth are blockers, not permission to edit nginx. "
-                   "For this proxy mount, append --managed-proxy to verify when supported by the installed helper.")
-    hint += ("\nAfter the managed work, collect evidence in one call:\n" +
-             command("verify") +
-             "\nIf applicable append --local-port N --health /native-health-path and, for a website, "
-             "--protected PREFIX_RELATIVE_PATH. Use actual package values only; omit unused flags. "
-             "On older images without this helper, perform the same scoped observations directly. "
-             "Read individual check states: unknown is not success. Do not poll the same check or rerun "
-             "a successful hook. Group independent checks into one tool call; investigate a failure, make "
-             "one relevant correction, then recheck. If no new evidence or safe fix remains, report the blocker.")
+        hint += ("\nBefore the hook, capture the scoped route baseline once (reuse it on repair):\n" + inspect +
+                 "\nThe host owns the public route. If the package also configures nginx, use its supported "
+                 "local-service mode where available: when install.sh supports --local, append --local-service "
+                 "to the managed agent-install command only if it preserves the package's access controls. "
+                 "Never replace the default route or another site's route. "
+                 "Static sites: publish beneath the assigned prefix and verify without --managed-proxy. "
+                 "For an HTTP service, skip mount only for mountRecheck.state=confirmed; otherwise bind this "
+                 "installation to the actual private listener:\n" + command("mount") +
+                 " --port PORT --token-header NAME --token-file FILE\n"
+                 "For an app without proxy authentication use --port PORT --no-proxy-token instead. "
+                 "FILE is a workspace-relative private token file; never print its value. "
+                 "Verify website delivery once (assigned page and its static assets):\n" + command("verify") +
+                 " --managed-proxy\nAn old URL returning 200 is not a receipt for this installation.")
     return hint
 
 

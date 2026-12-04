@@ -19,6 +19,25 @@ from agent_manage.adapters.openclaw import site_mount as mount
 
 
 class SiteMountTests(unittest.TestCase):
+    def test_legacy_replacement_requires_exact_scoped_snapshot_and_private_credential(self):
+        import hashlib
+        prefix = "/demo/"
+        token = "private-local-fixture-token"
+        block = ("location = /demo { absolute_redirect off; return 308 /demo/$is_args$args; }\n"
+                 "    location ^~ /demo/ {\n"
+                 "        proxy_pass http://127.0.0.1:4399/;\n"
+                 f"        proxy_set_header X-App-Proxy-Token {token};\n"
+                 "    }")
+        current = self.config.replace("location / {", block + "\nlocation / {")
+        digest = hashlib.sha256(block.encode()).hexdigest()
+        self.assertEqual(mount._replace_legacy_routes(current, prefix, 4399, "X-App-Proxy-Token", token, digest),
+                         self.config.replace("location / {", "\nlocation / {"))
+        for changed, port, secret, fingerprint in (
+                (current, 4400, token, digest), (current, 4399, token + "x", digest),
+                (current, 4399, token, "f" * 64),
+                (current.replace("proxy_pass ", "gzip off; proxy_pass "), 4399, token, digest)):
+            with self.subTest(port=port, digest=fingerprint), self.assertRaises(mount.MountError):
+                mount._replace_legacy_routes(changed, prefix, port, "X-App-Proxy-Token", secret, fingerprint)
     config = "events {} http { server { location = /neighbour/ { return 200; } location / { try_files $uri =404; } } }"
     args = ("/demo/", 4399, "f" * 64)
 

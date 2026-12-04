@@ -13,6 +13,30 @@ from scripts import installation_tools as cli
 
 
 class InstallationToolsTests(unittest.TestCase):
+    def test_default_site_check_fetches_only_the_page_and_its_assets(self):
+        page = "https://alpha.dola.site/demo/"
+        urls = []
+
+        def fetch(url, limit):
+            urls.append(url)
+            return {page: Response(200, "text/html", b'<script src="app.js"></script>'),
+                    page + "app.js": Response(200, "text/javascript", b"boot()")}[url]
+
+        result = verify_site("alpha", "/demo/", fetch=fetch)
+        self.assertEqual(result["page"]["state"], "pass")
+        self.assertEqual([asset["state"] for asset in result["assets"]], ["pass"])
+        self.assertEqual(urls, [page, page + "app.js"])
+
+    def test_mount_diagnostics_are_categorical_and_never_echo_unknown_errors(self):
+        from agent_manage.adapters.openclaw.site_mount import MountError
+        args = ["mount", "--agent", "demo", "--instance", "alpha", "--installation", "job-2",
+                "--prefix", "/demo/", "--port", "4399", "--no-proxy-token"]
+        for error, expected in [(MountError("OUTSIDE_ROUTES_CHANGED"), "OUTSIDE_ROUTES_CHANGED"),
+                                (ValueError("private token in a diagnostic"), "INVALID_OR_UNREADABLE_INPUT")]:
+            with patch.object(cli, "run", side_effect=error), redirect_stdout(StringIO()) as output:
+                self.assertNotEqual(cli.main(args), 0)
+                self.assertEqual(json.loads(output.getvalue()), {"error": expected})
+
     def test_verify_can_require_this_installations_managed_proxy_even_when_http_passes(self):
         args = ["verify", "--agent", "demo", "--instance", "alpha", "--installation", "job-2",
                 "--prefix", "/demo/", "--managed-proxy"]

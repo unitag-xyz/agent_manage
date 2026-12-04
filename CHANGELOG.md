@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.0.026 - 2026-12-04
+
+- Follow the package's installation instructions first. Investigate a specific
+  failure or route conflict instead of proactively rewriting the application
+  or making paid smoke calls; keep managed hook and website verification.
+- Keep platform model selection as a fallback for packages that do not set up
+  their application model. Stop after a successful bundled installer receipt.
+- Allow scoped replacement of a verified legacy proxy on reinstall without
+  modifying unrelated routes. Require the exact route snapshot, the same
+  private proxy credential, and a listener owned by the assigned workspace.
+- Support an opt-in local-service hook and return categorized mount errors
+  without printing private config or credentials.
+
 ## 1.0.025 - 2026-12-04
 
 - Verify managed install/start receipts independently of a failed OpenClaw

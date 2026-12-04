@@ -319,13 +319,14 @@ class InstanceManagerV2(
     def start_agent_services(self):
         return start_agents(self.config_path, dry_run=self.runner.dry_run)
 
-    def install_agent_service(self, agent_name, *, if_needed=False, installation_id=None, resume_after=None, blocked_after=None):
+    def install_agent_service(self, agent_name, *, if_needed=False, installation_id=None, resume_after=None, blocked_after=None,
+                              local_service=False):
         config = self._load_config()
         for agent in self._extract_agent_list(config):
             if agent.get("id") == agent_name and agent.get("workspace"):
                 return run_hook(self.config_path, agent_name, Path(agent["workspace"]), "install",
                                 dry_run=self.runner.dry_run, force=not if_needed, installation_id=installation_id,
-                                resume_after=resume_after, blocked_after=blocked_after)
+                                resume_after=resume_after, blocked_after=blocked_after, local_service=local_service)
         raise FileNotFoundError(f"Agent not found: {agent_name}")
 
 

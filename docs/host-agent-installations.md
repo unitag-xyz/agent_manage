@@ -190,37 +190,22 @@ ID can be retired from the active website list. If the trusted mount is unavaila
 the entry is retained until it can be verified. Installation history and the
 original order snapshot remain historical, not a live list of websites.
 
-The first turn identifies the instance, native Agent and the actual installation
-inputs. For a script it gives the exact managed hook command. The Agent should
-inspect only enough to make the hook safe, then run it rather than substitute
-a development server or a full test suite. A repair turn names the existing
-attempt and gives the resume and blocked commands for that same installation.
-Only website deliveries get a canonical public URL. Exercise that prefix from a
-fresh anonymous client without following redirects. Before finishing
-the run, the Agent is instructed to fix the assigned route and repeat the check
-if needed, without rerunning an already successful hook. For apps with login,
-it must also verify the actual session cookie path and that protected APIs still
-require login. These are Agent-side instructions, not a new verifier retry job.
-For a root-native web service the public prefix is an ingress concern. The
-prompt recommends preserving its loopback port, health endpoint, identity
-checks and normal startup; changing the proxy generator only for the assigned
-location; and resolving browser URLs against the public prefix. A local service
-failure and a public route failure should be diagnosed separately. This guidance
-does not guarantee an uninterrupted root site or replace the independent checks.
+The first turn reads the package's root `install.md`, when present. If it
+documents a bundled installer using the managed hook, run that command next;
+the individual scoped commands are fallbacks, not additional steps. On a
+successful receipt, report the result and end the turn without extra probes,
+reading login data, or writing memory. Keep the existing workspace and
+completed work on repair. Diagnose
+a concrete failing step; resume a failed hook only against its matching
+attempt, never an unknown outcome. For older package instructions requesting
+a nonce, do not fabricate one. The Host independently verifies delivery.
 
-For packages that **require an application LLM**, the current installation
-policy names Dola AIGateway provider `official` and model `deepseek-v4-flash`.
-It does not select the install chat's model or change instance defaults. The
-Agent finds the application's private configuration mechanism and checks a small
-real reply using the persisted settings the application consumes. If a package
-would import the install chat's defaults, provide its explicit private settings
-input before the first managed hook. A missing provider,
-model or usable credential is a blocker, not permission to try other accounts.
-No key is embedded in the message. Packages without an LLM skip this step.
-OpenClaw-specific hints cover the instance config and credential references;
-they are not a claim of DSH installation support. These instructions guide
-the Agent: lifecycle receipts and public website verification remain independent,
-and a model reply is not a new scheduler state or a platform-attested result.
+For packages that require an application LLM, follow the package's private
+configuration instructions without changing the installer's chat default.
+Older packages with no application-model setup use the platform fallback
+(`official/deepseek-v4-flash`) with the application's supported private input.
+Do not print credentials or make a paid smoke request. Successful installation
+is not an attestation of a real model reply.
 
 On OpenClaw Hosts the message includes the instance identify and the exact
 container-side workspace obtained while checking the grant, **not** a Host mount
@@ -238,14 +223,20 @@ The instructions limit edits to the bound app and assigned site, prohibit host
 administration and global installs, and do not change underlying OS permissions.
 
 For the single-service pilot, the Host handoff records the bound Agent workspace
-and package prefix. The installation turn keeps package start, health, login
-and model configuration, but must separate out legacy writes to the shared
-ingress in both install and start. If that cannot be done safely, stop.
+and package prefix. When a package documents an `install.sh --local` mode that
+preserves its access controls, append `--local-service` to the managed hook.
+Only the install script receives the flag; a repair of the same attempt
+remembers it. Do not change unrelated ingress routes or weaken application security.
 After a completed matching hook, use the scoped `mount` command with a
 one-segment prefix, the actual workspace-owned IPv4
 loopback listener port. Select `--no-proxy-token` explicitly, or provide
 `--token-header X-<name>-Proxy-Token --token-file relative/private-file`
 when the backend checks a private hop credential. Never pass its value on argv.
+For explicit legacy route migrations, the package may also provide
+`--replace-route-sha256` for the exact existing redirect and proxy pair.
+The mount helper requires the same assigned prefix, private proxy credential
+and workspace-owned listener. It rejects divergent routes and atomically
+replaces only those locations after testing the rendered configuration.
 Repeat the scoped mount for a new installation ID even if its website already
 answers. On helpers supporting `verify --managed-proxy`, this read-only check
 fails unless the canonical route, workspace and mount receipt belong to the
@@ -255,8 +246,9 @@ compares the inspect baseline, checks for collisions, tests a candidate before
 atomic replacement, and restores the previous config if reload signaling fails.
 Multi-upstream, WebSocket upgrades and general nginx directives are unsupported.
 Checks and locks protect cooperating installers, not arbitrary programs running
-as the same Unix user. Reload signaling is not delivery proof: exercise a real
-browser action and recheck the original sites before accepting delivery.
+as the same Unix user. Check the assigned website page and its referenced assets,
+not application workflows. A login or an authenticated business API call is not
+a delivery requirement. The original sites must remain unchanged.
 
 | Stage | Observations and limits |
 | --- | --- |
