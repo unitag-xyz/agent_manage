@@ -27,6 +27,11 @@ def installation_runtime_hint(*, workspace, instance, installation, agent, prefi
     inspect = command("inspect", *(["--existing-only"] if repair else []))
     hint = (bound + "Use only the bound workspace as the container user. No sudo, systemctl, Docker socket, "
             "host mounts or global installs.")
+    launcher = shlex.join(["python3", "-IB", "/opt/unitag-agent-manager/current/scripts/installation_task.py",
+                          "--agent", agent, "--installation", installation, "--attempt", str(max(0, repair)), "--"])
+    hint += ("\nLaunch the whole documented final setup command (including post-hook steps) in this workspace:\n" +
+             launcher + " COMMAND [ARGS...]\nNo secrets in argv. On running: report installation in progress "
+             "and end the turn. Do not poll or claim success. Host waits for completion.")
     if prefix:
         hint += ("\nBefore the hook, capture the scoped route baseline once (reuse it on repair):\n" + inspect +
                  "\nThe host owns the public route. If the package also configures nginx, use its supported "

@@ -53,7 +53,7 @@ class InstallationDispatcher:
             raise APIError("DISPATCH_UNKNOWN", "Installation operation is ambiguous")
         return items[0] if items else None
 
-    async def tick(self, instance, installation, inputs, *, hook_not_started=None):
+    async def tick(self, instance, installation, inputs, *, hook_not_started=None, task_record=None):
         """One short scheduling step. Never waits for model output."""
         if tuple(inputs) not in INSTALL_INPUTS:
             raise ValueError("An installation must have recognized template inputs")
@@ -144,8 +144,10 @@ class InstallationDispatcher:
                         else:
                             self.installations.continue_before_hook(instance, installation, row["thread_id"], row["run_id"])
                     else:
-                        advance("installed" if docs_only else "verifying")
-                elif result.get("status") == "failed" and "install.sh" in inputs:
+                        supervised = docs_only and task_record and await task_record()
+                        advance("installed" if docs_only and not supervised else "verifying")
+                elif result.get("status") in ("failed", "cancelled", "timed_out") and (
+                        result["status"] == "failed" and "install.sh" in inputs or task_record and await task_record()):
                     # A Gateway error reply is not the outcome of the managed install/start hook.
                     advance("verifying")
                 elif result.get("status") in ("failed", "cancelled", "timed_out"):

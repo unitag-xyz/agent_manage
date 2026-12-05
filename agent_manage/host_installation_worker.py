@@ -9,6 +9,7 @@ from .core.errors import APIError
 from .host_installation_session import host_installation_session
 from .installation_website import HostWebsiteProbe, verify_installation_website, website_baseline
 from .path_io import read_without_links
+from .installation_task import read_task
 
 
 LOG = logging.getLogger(__name__)
@@ -22,6 +23,8 @@ async def _hook_not_started(pools, row):
     def check():
         try:
             read_without_links(config, 4 << 20)
+            if read_task(config, row["native_agent_id"], row["installation_id"], max(0, row["repair_after"])):
+                return False
             for path in (receipt, receipt.with_suffix(".lock")):
                 try:
                     read_without_links(path, 0)
@@ -68,10 +71,43 @@ async def run_installation_batch(store, pools, probe):
                 inputs = row["inputs"].split(",")
                 if not pools.admits(instance, row["generation"]):
                     return
-                if row["phase"] == "verifying" and (path or "install.sh" in inputs):
+                async def task_record():
+                    host = pools.select(instance, row["generation"]).host
+                    if not callable(getattr(host, "config_path", None)):
+                        return None
+                    try:
+                        record = await asyncio.to_thread(read_task, host.config_path(), row["native_agent_id"],
+                                                         installation, max(0, row["repair_after"]))
+                    except (ValueError, OSError):
+                        record = {"status": "invalid"}
+                    if not pools.admits(instance, row["generation"]):
+                        raise APIError("RUNTIME_MISMATCH", "Installation binding changed while reading task")
+                    return record
+                task = await task_record() if row["phase"] == "verifying" else None
+                if row["phase"] == "verifying" and (task or path or "install.sh" in inputs):
                     async def wait_for(gate, code, seconds=120):
                         if pools.admits(instance, row["generation"]):
                             await asyncio.to_thread(store.await_verification, row, gate, code, seconds)
+                    if task and task["status"] == "running":
+                        await wait_for("package", "INSTALL_TASK_TIMEOUT", 3660)
+                        return
+                    if task and task["status"] != "complete":
+                        if task["status"] == "failed" and "install.sh" in inputs:
+                            repair = _repair_attempt(await _hook_receipt(pools, row))
+                            if repair:
+                                await asyncio.to_thread(store.schedule_repair, instance, installation,
+                                                        row["thread_id"], row["run_id"], *repair)
+                                return
+                        code = {"interrupted": "INSTALL_TASK_INTERRUPTED", "invalid": "INSTALL_TASK_INVALID",
+                                "failed": "INSTALL_TASK_FAILED"}.get(task["status"], "INSTALL_TASK_INVALID")
+                        await asyncio.to_thread(store.advance, instance, installation, "verifying", "failed",
+                                                error_code=code, expected_repair=row["repair_after"])
+                        return
+                    if task and not path and "install.sh" not in inputs:
+                        await asyncio.to_thread(store.confirm_execution, instance, installation, generation=row["generation"],
+                                                binding=row["agent_binding"], thread=row["thread_id"], run=row["run_id"],
+                                                succeeded=True)
+                        return
                     if "install.sh" in inputs:
                         data = await _hook_receipt(pools, row)
                         if data.get("setup_status") not in ("complete", "failed", "repairable"):
@@ -126,7 +162,8 @@ async def run_installation_batch(store, pools, probe):
                     native_agent_id=row["native_agent_id"], agent_binding=row["agent_binding"],
                 ) as dispatcher:
                     state = await dispatcher.tick(instance, installation, inputs,
-                                                  hook_not_started=lambda: _hook_not_started(pools, row))
+                                                  hook_not_started=lambda: _hook_not_started(pools, row),
+                                                  task_record=task_record)
                     # Keep the internal lease alive until any Manager write it just accepted has settled.
                     if state["phase"] in ("waitingForRuntime", "dispatching"):
                         await dispatcher.settle_submission()

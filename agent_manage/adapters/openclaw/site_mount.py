@@ -129,7 +129,7 @@ def site_source(config, workspace_root, agent, prefix, installation=None, expect
         return None
 
 
-def _mount_block(prefix, port, owner, *, header=None, token=None):
+def _mount_block(prefix, port, owner, *, header=None, token=None, websocket=True):
     prefix = normalize_public_path(prefix)
     if (not 1024 <= port <= 65535 or not re.fullmatch("[0-9a-f]{64}", owner)
             or prefix.count("/") != 2):
@@ -152,16 +152,38 @@ def _mount_block(prefix, port, owner, *, header=None, token=None):
              + secret + f"        proxy_cookie_path ~^/$ {prefix};\n"
              "        proxy_cookie_flags ~ secure;\n"
              "        proxy_http_version 1.1; proxy_buffering off;\n"
-             "    }\n    ")
+             + (_WS_HEADERS if websocket else "") + "    }\n    ")
+
+
+# Keep this in the owned location: installing a site must not change http/server scope.
+_WS_HEADERS = (
+    '        set $unitag_site_upgrade "";\n'
+    "        set $unitag_site_connection close;\n"
+    '        set $unitag_site_handshake "$http_upgrade:$http_connection";\n'
+    "        if ($unitag_site_handshake ~* ^websocket:(?:[^,]*,)*[[:blank:]]*upgrade[[:blank:]]*(?:,|$)) {\n"
+    "            set $unitag_site_upgrade websocket;\n"
+    "            set $unitag_site_connection upgrade;\n"
+    "        }\n"
+    "        proxy_set_header Upgrade $unitag_site_upgrade;\n"
+    "        proxy_set_header Connection $unitag_site_connection;\n"
+)
+
+
+def _recognized_blocks(prefix, port, owner, header, token):
+    # Match exact bytes, including credentials, for current and pre-WebSocket receipts.
+    return (_mount_block(prefix, port, owner, header=header, token=token, websocket=enabled)
+            for enabled in (True, False))
 
 
 def render_mount(config, prefix, port, owner, *, header=None, token=None):
     prefix = normalize_public_path(prefix)
     block = _mount_block(prefix, port, owner, header=header, token=token)
-    secret = f"        proxy_set_header {header} {token};\n" if header else ""
     before = route_stamp(config, prefix)
     repeat = block in config
-    removable = block if repeat else block.replace(secret, "", 1) if secret else None
+    variants = _recognized_blocks(prefix, port, owner, header, token)
+    removable = next((b for b in variants if b in config), None)
+    if removable is None and header:
+        removable = next((b for b in _recognized_blocks(prefix, port, owner, None, None) if b in config), None)
     original = config.replace(removable, "", 1) if removable else config
     root = _mount_insertion_point(original, prefix)
     if repeat:
@@ -267,8 +289,9 @@ def remove_managed_mount(config, prefix, owner):
     token = re.search(r"^        proxy_set_header (X-[A-Za-z0-9-]+-Proxy-Token) ([A-Za-z0-9_-]+);$", tail,
                       re.M | re.I)
     for header, value in ((None, None), token.groups() if token else (None, None)):
-        block = _mount_block(prefix, int(port[1]), owner, header=header, token=value)
-        if tail.startswith(block):
+        block = next((b for b in _recognized_blocks(prefix, int(port[1]), owner, header, value)
+                      if tail.startswith(b)), None)
+        if block:
             result = config[:block_start] + tail[len(block):]
             if route_stamp(result, prefix) != route_stamp(config, prefix):
                 raise ValueError("Unrelated routes would change")
@@ -468,9 +491,10 @@ def recheck_mount(cfg, agent, ws, installation):
             if type(port) is not int or not 1024 <= port <= 65535 or bool(header) != bool(file):
                 return blocked("CONFIG_MISMATCH")
             def checked_ingress():
-                block = _mount_block(prefix, port, owner, header=header, token=_proxy_token(ws, file))
                 cfg_text = read_without_links(live, 256 << 10).decode()
-                if (hashlib.sha256(block.encode()).hexdigest() != options["blockHash"] or block not in cfg_text
+                blocks = _recognized_blocks(prefix, port, owner, header, _proxy_token(ws, file))
+                if (not any(b in cfg_text and hashlib.sha256(b.encode()).hexdigest() == options["blockHash"]
+                            for b in blocks)
                         or remove_managed_mount(cfg_text, prefix, owner) == cfg_text):
                     raise ValueError("different route")
                 validate_nginx_config(cfg_text, resolve_nginx_port(os.environ.get("UNITAG_NGINX_PORT")))

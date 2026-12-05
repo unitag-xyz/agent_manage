@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 1.0.027 - 2026-12-05
+
+- Website delivery checks follow up to three redirects within the assigned
+  HTTPS origin and site prefix, while verifying route ownership and returning
+  the canonical entry URL, not the redirect destination.
+
+- Host installation chats can hand the template's complete command to a
+  container-local supervisor. A running receipt ends the model's wait, not
+  the installation; hook results and Host website verification still apply.
+
+- Managed website subpaths forward WebSocket handshakes as well as ordinary
+  HTTP traffic. An explicit remount upgrades the site's generated configuration;
+  existing HTTP-only mount receipts remain verifiable and removable.
+
 ## 1.0.026 - 2026-12-04
 
 - Follow the package's installation instructions first. Investigate a specific

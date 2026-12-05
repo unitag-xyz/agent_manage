@@ -52,7 +52,7 @@ For an instruction-only package (only `install.md`, no website), a known
 successful terminal result for the exact installation thread and run completes
 setup. Assistant text, unknown outcomes and unrelated runs do not count.
 For a website job the scheduler compares the public page with the pre-install
-baseline. It requires a nonempty HTML response without redirects and a source
+baseline. It requires a nonempty final HTML response and a source
 for that assigned prefix: either the managed proxy block for that workspace and
 Agent, or a static index whose bytes match the response. There is no public
 proof file. Unchanged content or an unrecognized route is not registered.
@@ -86,6 +86,22 @@ if required. Do not interpret the website authority header as peer authenticatio
 
 ### What the installation Agent receives
 
+For a long deterministic final command, the OpenClaw runtime supplies a local
+launcher prefix. Append the documented command and its arguments after `--`
+in the registered workspace. The entry point can be Shell, Node, Python or
+another executable; there is no required filename. Keep any post-hook health,
+configuration and mounting steps within that command. Never pass credentials
+on its command line. This is not a browser method or a privileged Host shell.
+
+The launcher returns `running` once the supervisor has taken ownership as the
+container user. Report that the installation is in progress and end the chat
+turn; do not ask the model to poll. The same installation, Agent and attempt
+cannot submit a different command or start the original twice. The Chat2
+thread retains the dispatch and tool history; it is not a live pip log.
+The Host waits for the outer command as well as the existing verification
+gates. A completed chat turn, a detached PID or a successful inner hook alone
+does not deliver a URL. A lost supervisor is not automatically relaunched.
+
 For an existing OpenClaw Agent, the explicit local reinstall path is
 `reinstall-agent --template-name NAME --agent-name AGENT --template-zip-sha256 SHA256`.
 It uses the Host-staged `NAME.zip` (or an explicit `--template-zip-url`) and
@@ -116,9 +132,12 @@ uses the standard shared Manager UID 1000; adapt its owner if the Host uses a
 different Manager UID. Deploy a Manager release containing the probe script
 before probing or resuming website orders.
 
-The Host worker makes one HTTPS GET to the canonical instance website and
-only returns a digest or an absent baseline. It never follows redirects or
-connects to private addresses. Static delivery needs a changed page matching
+The Host worker starts at the canonical instance website and permits up to
+three HTTP 301/302/303/307/308 hops, on the same HTTPS origin and within that
+site's assigned path. Each hop is a fresh anonymous GET to a public address.
+Loops, out-of-scope targets and ambiguous paths are rejected. The order always
+returns the original entry URL, not the final page (for example, a login page).
+Static delivery needs a changed page matching
 the local index. A scripted managed proxy may serve identical HTML on reinstall
 only when the workspace, Agent, prefix, current installation's mount receipt and
 generated route all match. A successful public GET by itself is not delivery.

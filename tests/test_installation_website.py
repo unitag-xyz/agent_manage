@@ -10,6 +10,7 @@ import subprocess
 import asyncio
 from pathlib import Path
 import tempfile
+from email.message import Message
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -47,14 +48,60 @@ async def unix_probe(root):
 
 def mock_response(*, status=200, body=b"", mime="text/html", encoding="identity"):
     response = Mock(status=status)
-    response.getheader.return_value = encoding
-    response.headers.get_content_type.return_value = mime
+    response.headers = Message()
+    response.headers["Content-Encoding"] = encoding
+    response.headers["Content-Type"] = mime
+    response.getheader.side_effect = response.headers.get
     response.read.side_effect = lambda limit: body[:limit]
     return response
 
 
 @unittest.skipUnless(web, "Requires the Manager server extra")
 class InstallationWebsiteTests(unittest.IsolatedAsyncioTestCase):
+    def _redirect_probe(self, locations, *, final_status=200, mime="text/html", baseline=False):
+        from agent_manage.host_website_probe import probe_website
+        responses = []
+        for status, location in locations:
+            response = mock_response(status=status)
+            for value in location if isinstance(location, tuple) else (location,):
+                response.headers["Location"] = value
+            responses.append(response)
+        responses.append(mock_response(status=final_status, body=b"login", mime=mime))
+        conn = Mock()
+        conn.getresponse.side_effect = responses
+        with patch("agent_manage.host_website_probe.http.client.HTTPSConnection", return_value=conn) as https:
+            digest = probe_website({"instance": "alpha", "path": "/game/", "baseline": baseline})
+        self.assertTrue(all(c.args == ("alpha.dola.site",) for c in https.call_args_list))
+        for call in conn.request.call_args_list:
+            self.assertEqual(call.args[0], "GET")
+            self.assertEqual(set(call.kwargs["headers"]), {"Cache-Control", "Accept-Encoding"})
+        return digest, [c.args[1] for c in conn.request.call_args_list]
+
+    def test_scoped_redirect_chain_and_query(self):
+        digest, paths = self._redirect_probe([(302, "login/start"), (307, "../auth?lang=en"),
+                                              (308, "https://ALPHA.dola.site:443/game/done#form")])
+        self.assertEqual(paths, ["/game/", "/game/login/start", "/game/auth?lang=en", "/game/done"])
+        self.assertEqual(digest, hashlib.sha256(b"login").hexdigest())
+        for code in (301, 302, 303, 307, 308):
+            self.assertEqual(self._redirect_probe([(code, "/game/login")], baseline=True)[0], digest)
+        self.assertIsNone(self._redirect_probe([(302, "login")], mime="text/plain")[0])
+        self.assertIsNone(self._redirect_probe([(302, "login")], final_status=404, baseline=True)[0])
+
+    def test_redirect_scope_checked_before_each_request(self):
+        for location in ("https://other.dola.site/game/", "//other.dola.site/game/", "/games/login", "../login",
+                         "/game/%2e%2e/login", "/game/%252e%252e/login", "/game/a%2fb", "/game/a\\b",
+                         "https://user@alpha.dola.site/game/login", "http://alpha.dola.site/game/login",
+                         "https://alpha.dola.site:8443/game/login", "///alpha.dola.site/game/login",
+                         "/game/a\rb", ("/game/a", "/game/b"), "#same"):
+            with self.subTest(location=location):
+                self.assertEqual(self._redirect_probe([(302, location)]), (None, ["/game/"]))
+        self.assertEqual(self._redirect_probe([(302, "first"), (302, "/outside/")]),
+                         (None, ["/game/", "/game/first"]))
+        self.assertEqual(self._redirect_probe([(302, x) for x in ("1", "2", "3", "4")]),
+                         (None, ["/game/", "/game/1", "/game/2", "/game/3"]))
+        self.assertEqual(self._redirect_probe([(302, "one"), (302, "/game/")]),
+                         (None, ["/game/", "/game/one"]))
+
     async def test_same_release_needs_current_mount_and_valid_html(self):
         digest = "a" * 64
         probe = SimpleNamespace(fingerprint=AsyncMock(return_value=digest))
@@ -137,6 +184,10 @@ class InstallationWebsiteTests(unittest.IsolatedAsyncioTestCase):
                             self.assertFalse(store.websites("alpha"))
                         host.installation_site_source.return_value = (
                             "current-managed-proxy" if unchanged_reinstall else hashlib.sha256(page).hexdigest())
+                        with patch("agent_manage.host_installation_worker.read_task", return_value={"status": "running"}):
+                            await run_installation_batch(store, pools, client)
+                        self.assertEqual(poll()["phase"], "verifying")
+                        self.assertFalse(store.websites("alpha"))
                         await run_installation_batch(store, pools, client)
                         await run_installation_batch(store, pools, client)
                         self.assertEqual(poll()["phase"], "installed")
@@ -156,23 +207,29 @@ class InstallationWebsiteTests(unittest.IsolatedAsyncioTestCase):
             site = root / "html/game"
             site.mkdir(parents=True)
             subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                            "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+                            "-subj", "/CN=alpha.dola.site", "-addext", "subjectAltName=DNS:alpha.dola.site",
                             "-keyout", str(root / "key"), "-out", str(root / "cert")],
                            check=True, capture_output=True, timeout=10)
             with socket.socket() as listener:
                 listener.bind(("127.0.0.1", 0))
                 port = listener.getsockname()[1]
-            (root / "nginx.conf").write_text(f"user {__import__('pwd').getpwuid(os.getuid()).pw_name};\n"
-                f"daemon off; events {{}} http {{ default_type text/html; server {{ listen 127.0.0.1:{port} ssl; "
-                f"ssl_certificate {root}/cert; ssl_certificate_key {root}/key; root {root}/html; }} }}")
+            temps = " ".join(f"{name}_temp_path {root}/{name};" for name in
+                             ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
+            (root / "nginx.conf").write_text(f"pid {root}/pid; error_log stderr; daemon off; events {{}} "
+                f"http {{ access_log off; {temps} default_type text/html; server {{ listen 127.0.0.1:{port} ssl; "
+                f"ssl_certificate {root}/cert; ssl_certificate_key {root}/key; root {root}/html; "
+                "absolute_redirect off; location = /game/ { return 302 /game/index.html; } } }")
             proc = subprocess.Popen(["nginx", "-p", directory, "-c", str(root / "nginx.conf")],
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
                 ctx = ssl.create_default_context(cafile=str(root / "cert"))
-                https = http.client.HTTPSConnection
-                with patch("agent_manage.host_website_probe.http.client.HTTPSConnection",
-                           side_effect=lambda *_args, **kw: https("127.0.0.1", port, context=ctx, **kw)), patch(
-                           "agent_manage.host_website_probe._connect_public", socket.create_connection):
+                transport = SimpleNamespace(client=SimpleNamespace(HTTPException=http.client.HTTPException,
+                    HTTPSConnection=lambda hostname, **kw: http.client.HTTPSConnection(hostname, context=ctx, **kw)))
+                def local_endpoint(address, timeout, source_address=None):
+                    self.assertEqual(address, ("alpha.dola.site", 443))
+                    return socket.create_connection(("127.0.0.1", port), timeout, source_address)
+                with patch("agent_manage.host_website_probe.http", transport), patch(
+                           "agent_manage.host_website_probe._connect_public", local_endpoint):
                     async with unix_probe(root) as client:
                         (site / "index.html").write_bytes(b"old")
                         for _ in range(100):
@@ -237,6 +294,7 @@ class InstallationWebsiteTests(unittest.IsolatedAsyncioTestCase):
             store.advance("alpha", "setup-1", "running", "verifying")
             current = generation
             pools = SimpleNamespace(select=Mock(), admits=lambda instance, token: instance == "alpha" and token == current)
+            pools.select.return_value.host.config_path.return_value = Path(temp) / "openclaw.json"
 
             async def replace_container(*_):
                 nonlocal current

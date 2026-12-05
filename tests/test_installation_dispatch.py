@@ -252,7 +252,7 @@ class InstallationDispatcherTests(unittest.IsolatedAsyncioTestCase):
         hook.parent.mkdir(parents=True)
         pools = Mock()
         pools.select.return_value.host.config_path.return_value = config
-        row = dict(instance_id="alpha", generation="gen", native_agent_id="main", installation_id="missing")
+        row = dict(instance_id="alpha", generation="gen", native_agent_id="main", installation_id="missing", repair_after=0)
         async def unstarted():
             return await _hook_not_started(pools, row)
         hook.write_text("bad")

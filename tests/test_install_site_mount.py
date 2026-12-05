@@ -1,4 +1,6 @@
 import unittest
+import hashlib
+import json
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
@@ -48,6 +50,103 @@ class SiteMountTests(unittest.TestCase):
         self.assertIn("proxy_cookie_path ~^/$ /demo/;", candidate)
         self.assertIn("location / { try_files $uri =404; }", candidate)
         self.assertEqual(render_mount(candidate, *self.args), candidate)
+
+    def test_previous_http_only_block_can_be_verified_removed_and_upgraded_in_isolation(self):
+        previous = ("# unitag-site " + "f" * 64 + "\n"
+                    "    location = /demo { return 308 /demo/$is_args$args; }\n"
+                    "    location /demo/ {\n"
+                    "        proxy_pass http://127.0.0.1:4399/;\n"
+                    "        proxy_set_header Host 127.0.0.1:4399;\n"
+                    "        proxy_set_header X-Forwarded-Host $host;\n"
+                    "        proxy_set_header X-Forwarded-Proto https;\n"
+                    "        proxy_set_header X-Forwarded-For $remote_addr;\n"
+                    "        proxy_set_header X-Real-IP $remote_addr;\n"
+                    "        proxy_set_header X-Test-Proxy-Token private-test-token;\n"
+                    "        proxy_cookie_path ~^/$ /demo/;\n"
+                    "        proxy_cookie_flags ~ secure;\n"
+                    "        proxy_http_version 1.1; proxy_buffering off;\n"
+                    "    }\n    ")
+        config = self.config.replace("location / {", previous + "location / {")
+        options = dict(header="X-Test-Proxy-Token", token="private-test-token")
+        self.assertEqual(mount.remove_managed_mount(config, "/demo/", self.args[2]), self.config)
+        current = render_mount(config, *self.args, **options)
+        self.assertIn("proxy_set_header Upgrade ", current)
+        self.assertEqual(current, render_mount(self.config, *self.args, **options))
+        self.assertEqual(current, render_mount(current, *self.args, **options))
+        for unsafe in (config.replace("4399", "4400"), config.replace("private-test-token", "different-secret-token"),
+                       config.replace("proxy_buffering off", "proxy_buffering on")):
+            with self.assertRaises(ValueError):
+                render_mount(unsafe, *self.args, **options)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux Host mount receipts")
+    def test_recheck_authenticates_pre_upgrade_receipt_without_rewriting_nginx(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cfg = home / ".openclaw/openclaw.json"
+            ws = home / "demo"
+            ws.mkdir()
+            cfg.parent.mkdir()
+            prefix, agent, digest = "/demo/", "demo", "a" * 64
+            scope = [str(ws), prefix]
+            owner = hashlib.sha256(json.dumps([str(ws), agent, prefix]).encode()).hexdigest()
+            block = mount._mount_block(prefix, 4399, owner, websocket=False)
+            live = cfg.parent / "nginx/nginx.conf"
+            live.parent.mkdir()
+            live.write_text(self.config.replace("location / {", block + "location / {"))
+            before = live.read_bytes()
+            mount._assignment(cfg, agent).parent.mkdir(parents=True)
+            mount._mount_receipt(cfg, agent).write_text(json.dumps([*scope, "old"]))
+            mount.assign(cfg, agent, ws, prefix, package_digest=digest, reinstall=True)
+            releases = cfg.parent / "agent-manage/agents"
+            releases.mkdir()
+            (releases / "demo.json").write_text(json.dumps(dict(agent_name=agent, config_path=str(cfg),
+                                                                workspace=str(ws), archive_sha256=digest)))
+            options = dict(owner=owner, workspaceIdentity=[ws.stat().st_dev, ws.stat().st_ino], package=digest,
+                           port=4399, header=None, file=None, blockHash=hashlib.sha256(block.encode()).hexdigest())
+            mount._mount_options(cfg, agent).write_text(json.dumps(options))
+            with patch.object(Path, "home", return_value=home), patch.object(mount.os, "geteuid", return_value=1000), \
+                    patch.object(mount, "NGINX_CONFIG_PATH", live), patch.object(mount, "_owned_listener", return_value=True), \
+                    patch.object(mount, "_active_nginx", return_value=True), patch.object(mount, "_nginx_command"), \
+                    patch.object(mount, "validate_nginx_config"):
+                self.assertEqual(mount.recheck_mount(cfg, agent, ws, "new"),
+                                 {"state": "confirmed", "previousInstallation": "old"})
+                self.assertEqual(live.read_bytes(), before)
+                live.write_text(live.read_text().replace("proxy_buffering off", "proxy_buffering on"))
+                self.assertEqual(mount.recheck_mount(cfg, agent, ws, "new")["code"], "INSTALL_MOUNT_CONFIG_MISMATCH")
+
+    @unittest.skipUnless(os.getenv("INSTALL_TEST_NATIVE_NGINX") and shutil.which("nginx") and shutil.which("node"),
+                         "native nginx, node and ws integration")
+    def test_native_websocket_roundtrip_and_http_isolation(self):
+        script = Path(__file__).parent / "fixtures/site_mount_ws.cjs"
+        with tempfile.TemporaryDirectory() as tmp, subprocess.Popen(
+                ["node", str(script), "server"], stdout=subprocess.PIPE, text=True) as app:
+            try:
+                upstream = int(app.stdout.readline())
+                with socket.socket() as picker:
+                    picker.bind(("127.0.0.1", 0))
+                    port = picker.getsockname()[1]
+                paths = " ".join(f"{k}_temp_path {tmp}/{k};"
+                                 for k in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
+                base = (f"pid {tmp}/pid; error_log stderr; events {{}} http {{ access_log off; {paths} "
+                        f"server {{ listen 127.0.0.1:{port}; location /neighbour/ {{ return 200 other-ok; }} "
+                        "location / { return 200 root-ok; } } }")
+                cfg = Path(tmp) / "nginx.conf"
+                cfg.write_text(render_mount(base, "/demo/", upstream, "a" * 64, header="X-Test-Proxy-Token",
+                                            token="private-test-token"))
+                subprocess.run(["nginx", "-t", "-p", tmp, "-c", str(cfg)], check=True)
+                with subprocess.Popen(["nginx", "-p", tmp, "-c", str(cfg), "-g", "daemon off;"]) as nginx:
+                    try:
+                        for _ in range(100):
+                            try:
+                                with socket.create_connection(("127.0.0.1", port), timeout=.2):
+                                    break
+                            except OSError:
+                                time.sleep(.025)
+                        subprocess.run(["node", str(script), "client", str(port)], check=True, timeout=10)
+                    finally:
+                        nginx.terminate()
+            finally:
+                app.terminate()
 
     def test_source_belongs_to_assigned_workspace_and_prefix(self):
         import hashlib
@@ -118,7 +217,9 @@ class SiteMountTests(unittest.TestCase):
                 with socket.socket() as picker:
                     picker.bind(("127.0.0.1", 0))
                     port = picker.getsockname()[1]
-                config = ("pid " + tmp + "/nginx.pid; error_log stderr; events {} http { access_log off; "
+                paths = " ".join(f"{k}_temp_path {tmp}/{k};"
+                                 for k in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
+                config = ("pid " + tmp + "/nginx.pid; error_log stderr; events {} http { access_log off; " + paths + " "
                           + f"server {{ listen 127.0.0.1:{port}; location / {{ return 204; }} }} }}")
                 cfg = Path(tmp) / "nginx.conf"
                 cfg.write_text(render_mount(config, "/demo/", app.server_port, "b" * 64))
