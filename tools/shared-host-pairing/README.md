@@ -1,4 +1,4 @@
-# Shared Host: first enrollment on OpenClaw 2026.7.1
+# Shared Host: first enrollment on the July OpenClaw family
 
 Only the maintained shared Manager, after a platform grant on the Host binding,
 uses this helper. It does not apply to Fly, standalone, Chat1 or the browser.
@@ -8,6 +8,10 @@ For a first signed `NOT_PAIRED / not-paired` response, the Manager sends its own
 public key and the native request ID to a socket-activated Host service. The
 service verifies the peer against systemd's live Manager MainPID (UID 1000), the
 DockerManager catalog, and the currently running labeled container by full ID.
+The approval program also checks the installed OpenClaw package name and exact
+version against the catalog before contacting the Gateway. Deploy the broker
+and approval program together; updating only the Manager does not replace
+previously installed copies of the Host pairing helper.
 Inside that exact container a fixed program running as node calls the local
 Gateway's device inventory and approval RPCs. Only the matching first request
 for the backend operator and the expected scopes is eligible. No host paths,

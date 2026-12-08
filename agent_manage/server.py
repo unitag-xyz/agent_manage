@@ -253,8 +253,11 @@ def create_app(service, platform_pool=None, platform_release=None, *, platform_o
         forwarding = True
 
         def check_binding():
-            if platform and shared and not platform_pool.admits(offer["runtimeId"], offer["bindingId"]):
-                raise APIError("RUNTIME_MISMATCH", "The Host binding is no longer current")
+            if platform and shared:
+                if service is not None and service.binding_guard:
+                    service.binding_guard()
+                elif not platform_pool.admits(offer["runtimeId"], offer["bindingId"]):
+                    raise APIError("RUNTIME_MISMATCH", "The Host binding is no longer current")
 
         async def receive_handshake():
             message = await asyncio.wait_for(ws.receive(), 10)

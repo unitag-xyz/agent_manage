@@ -38,7 +38,9 @@ learn a new pin on reconnect. A changed configuration needs a new trusted
 registration. The opaque revision is not the local file digest, and the
 OpenClaw installation key must not be copied into Manager.
 
-Production profile provisioning is not included in this pilot. In particular,
+Production profile provisioning for the November layout is not included in this pilot.
+For July containers on a shared Host see [per-container binding](v1-operations.md#shared-host-native-binding).
+In particular,
 do not use the local test's controlled static capture procedure as a substitute
 for trusted provisioning of an already running customer instance.
 

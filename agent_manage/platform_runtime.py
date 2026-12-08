@@ -192,7 +192,13 @@ class SharedPlatformRuntimePool:
         if value is None or value["bindingId"] != generation:
             return False
         current = self.pools.get(runtime)
-        return current is None or current[0]["bindingId"] != generation or current[0] == value
+        return (current is None or current[0]["bindingId"] != generation or current[0] == value
+                or self._allows_refresh(current, value))
+
+    @staticmethod
+    def _allows_refresh(current, value):
+        refresh = getattr(current[1].host, "allows_profile_refresh", None)
+        return refresh is not None and refresh(current[0], value)
 
     def website_retired(self, site):
         instance = site["instance_id"]
@@ -210,7 +216,7 @@ class SharedPlatformRuntimePool:
         current = self.pools.get(runtime)
         if current is not None and current[0] == value:
             return current[1]
-        if current is not None and current[0]["bindingId"] == generation:
+        if current is not None and current[0]["bindingId"] == generation and not self._allows_refresh(current, value):
             raise APIError("RUNTIME_MISMATCH", "A Host binding cannot change within a generation")
         if current is None and len(self.pools) >= 512:
             raise APIError("BUSY", "Host runtime capacity reached", retryable=True)
@@ -256,8 +262,7 @@ class SharedPlatformRuntimePool:
     async def probe_ready(self, runtime, generation):
         pool = self.select(runtime, generation)
         await pool.host.probe_shared_relay()
-        if not self.admits(runtime, generation):
-            raise APIError("RUNTIME_MISMATCH", "The Host binding changed during readiness")
+        pool.binding_guard()
 
     @asynccontextmanager
     async def session(self, grant):
@@ -268,8 +273,7 @@ class SharedPlatformRuntimePool:
         try:
             result = await pool.open(grant)
             try:
-                if not self.admits(grant.runtime_id, grant.binding_id):
-                    raise APIError("RUNTIME_MISMATCH", "The Host binding changed during authorization")
+                pool.binding_guard()
                 yield result
             finally:
                 result[0].auth.revoke(result[1].context["leaseId"])

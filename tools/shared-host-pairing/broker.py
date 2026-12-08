@@ -64,21 +64,24 @@ def provision(request):
     # Catalog and scripts are installed by the Host, never read from tenant mounts.
     def current():
         profile = json.loads((CATALOG / (instance + ".json")).read_bytes())
-        return (profile.get("instanceIdentify") == instance and profile.get("bindingId") == generation
-                and profile.get("nativeVersion") == "2026.7.1" and
-                read_command([*DOCKER, "inspect", "--type", "container", "--format", LABELS, "unitag-instance-" + instance])
-                == f"{generation} true true {instance}")
+        version = profile.get("nativeVersion")
+        if (profile.get("instanceIdentify") == instance and profile.get("bindingId") == generation
+                and isinstance(version, str) and re.fullmatch(r"2026\.7\.[1-9][0-9]{0,5}(?:-[1-9][0-9]{0,5})?", version)
+                and read_command([*DOCKER, "inspect", "--type", "container", "--format", LABELS, "unitag-instance-" + instance])
+                == f"{generation} true true {instance}"):
+            return version
 
-    if not current():
+    version = current()
+    if not version:
         return refused("stale container binding")
     if not reserve(RECEIPTS, generation, request_id, key):
         return refused("conflicting enrollment receipt")
     result = subprocess.run([*DOCKER, "exec", "-i", "--user", "1000:1000", "--workdir", "/app", generation,
-                             "/usr/local/bin/node", "--input-type=module", "-", request_id, key],
+                             "/usr/local/bin/node", "--input-type=module", "-", request_id, key, version],
                             input=APPROVE.read_bytes(), timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if result.returncode != 0:
         return refused("native approval not confirmed")
-    return current() or refused("binding changed after approval")
+    return current() == version or refused("binding changed after approval")
 
 
 def serve(client):

@@ -55,14 +55,14 @@ class EnrollmentTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as records:
             catalog = Path(td)
             (catalog / "instance.json").write_text(broker.json.dumps(
-                {"instanceIdentify": "instance", "bindingId": GEN, "nativeVersion": "2026.7.1"}))
+                {"instanceIdentify": "instance", "bindingId": GEN, "nativeVersion": "2026.7.36"}))
             live = f"{GEN} true true instance"
             with (patch.object(broker, "CATALOG", catalog), patch.object(broker, "RECEIPTS", Path(records)),
                   patch.object(broker, "read_command", side_effect=["777", live, live]),
                   patch.object(broker.subprocess, "run", return_value=Mock(returncode=0)) as execute):
                 self.assertTrue(broker.serve(peer))
-                self.assertEqual([GEN, "/usr/local/bin/node", "--input-type=module", "-", REQ, KEY],
-                                 execute.call_args.args[0][-6:])
+                self.assertEqual([GEN, "/usr/local/bin/node", "--input-type=module", "-", REQ, KEY, "2026.7.36"],
+                                 execute.call_args.args[0][-7:])
                 self.assertTrue((Path(records) / GEN).is_file())
 
     def test_stale_generation_never_executes(self):
@@ -85,7 +85,7 @@ class EnrollmentTests(unittest.IsolatedAsyncioTestCase):
                 argv = execute.call_args.args[0]
                 self.assertIn(GEN, argv)
                 self.assertIn("1000:1000", argv)
-                self.assertEqual([REQ, KEY], argv[-2:])
+                self.assertEqual([REQ, KEY, "2026.7.1"], argv[-3:])
 
     @unittest.skipUnless(hasattr(broker.os, "O_DIRECTORY"), "Linux receipt directory fsync")
     def test_enrollment_receipt_survives_restart_and_denies_new_request(self):

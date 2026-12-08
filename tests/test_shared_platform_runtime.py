@@ -17,6 +17,44 @@ from agent_manage.server import create_app
 @unittest.skipUnless(os.name == "posix" and os.geteuid() == 0 and Path("/run").is_dir(),
                      "requires a disposable Linux root-owned catalog")
 class SharedPlatformRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_trusted_pin_rotation_retires_old_session_but_cannot_change_route(self):
+        with tempfile.TemporaryDirectory(dir="/run") as directory:
+            root = Path(directory)
+            bindings, relays = root / "bindings", root / "relays"
+            bindings.mkdir()
+            relays.mkdir()
+            gen = "f" * 64
+            profile = dict(instanceIdentify="alpha", bindingId=gen, mountRoot=str(root / "mnt"),
+                           gatewayOriginDomain="agent.example", nativeVersion="2026.7.36")
+            file = bindings / "alpha.json"
+            def write(c):
+                profile["configRevisionPin"] = dict(rawSha256=c * 64, gatewayRevision="hmac-sha256:v1:" + c * 43)
+                file.write_text(json.dumps(profile))
+            pool = SharedPlatformRuntimePool(root / "private", "test", {
+                "bindingDirectory": str(bindings), "relayDirectory": str(relays)})
+            try:
+                write("a")
+                old = pool.select("alpha", gen)
+                async def rotate_during_probe():
+                    write("b")
+                old.host.probe_shared_relay = rotate_during_probe
+                with self.assertRaises(APIError):
+                    await pool.probe_ready("alpha", gen)
+                with self.assertRaises(APIError):
+                    old.binding_guard()
+                self.assertTrue(pool.admits("alpha", gen))
+                fresh = pool.select("alpha", gen)
+                await asyncio.gather(*pool.retiring)
+                self.assertTrue(old.closed)
+                self.assertIsNot(fresh, old)
+                profile["mountRoot"] = str(root / "other")
+                write("c")
+                self.assertFalse(pool.admits("alpha", gen))
+                with self.assertRaises(APIError):
+                    pool.select("alpha", gen)
+            finally:
+                await pool.close()
+
     async def test_export_socket_is_separate_from_private_state_and_not_peer_writable(self):
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory(dir="/run") as directory:

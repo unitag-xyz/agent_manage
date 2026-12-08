@@ -5,7 +5,9 @@ import { createHash } from 'node:crypto';
 import { callGatewayFromCli } from 'openclaw/plugin-sdk/gateway-runtime';
 
 async function approve() {
-  const [requestId, publicKey] = process.argv.slice(2);
+  const [requestId, publicKey, expectedVersion] = process.argv.slice(2);
+  const pkg = JSON.parse(fs.readFileSync('/app/package.json', 'utf8'));
+  if (pkg.name !== 'openclaw' || !expectedVersion || pkg.version !== expectedVersion) return false;
   const deviceId = createHash('sha256').update(Buffer.from(publicKey, 'base64url')).digest('hex');
   const config = JSON.parse(fs.readFileSync('/home/node/.openclaw/openclaw.json', 'utf8'));
   const token = config.gateway?.auth?.token;

@@ -16,6 +16,13 @@ def native_path(value):
     return PurePosixPath(value)
 
 
+def valid_pin(pin):
+    return (isinstance(pin, dict) and set(pin) == {"rawSha256", "gatewayRevision"}
+            and isinstance(pin["rawSha256"], str) and re.fullmatch(r"[0-9a-f]{64}", pin["rawSha256"])
+            and isinstance(pin["gatewayRevision"], str)
+            and re.fullmatch(r"hmac-sha256:v1:[A-Za-z0-9_-]{43}", pin["gatewayRevision"]) is not None)
+
+
 class HostBinding:
     def __init__(self, registration, config_path, *, parse_config=json.loads, require_revision_pin=False):
         value = registration["hostBinding"]
@@ -61,11 +68,7 @@ class HostBinding:
         self.revision_pin = None
         if require_revision_pin:
             pin = value.get("configRevisionPin")
-            if (not isinstance(pin, dict) or set(pin) != {"rawSha256", "gatewayRevision"}
-                    or not isinstance(pin["rawSha256"], str)
-                    or not re.fullmatch(r"[0-9a-f]{64}", pin["rawSha256"])
-                    or not isinstance(pin["gatewayRevision"], str)
-                    or not re.fullmatch(r"hmac-sha256:v1:[A-Za-z0-9_-]{43}", pin["gatewayRevision"])):
+            if not valid_pin(pin):
                 raise APIError("RUNTIME_MISMATCH", "Trusted configuration revision pin is required")
             self.revision_pin = (pin["rawSha256"], pin["gatewayRevision"])
         config = self.read_config()

@@ -33,6 +33,31 @@ Chat 使用明确的最小范围，管理员才用 `*`。平台撤销用户权�
 
 旧 CLI 不需要这套网络授权，也不需要安装 server extra。
 
+## Shared Host native binding
+
+DockerManager publishes the exact installed version for each verified running
+container, not the Host's default image tag. Enable the shared relay with
+`HostChatGateway:EnableSharedNativeRelay`; a legacy non-empty
+`SharedNativeVersion` setting still enables it but does not select a version.
+The release mounted read-only in the container must include
+`scripts/host_native_snapshot.py`. Install the matching Host pairing helpers
+as well as the shared Manager before enabling the new publisher.
+
+For July releases before 2026.7.33 the Gateway snapshot is compared with the
+raw local digest. From 2026.7.33 the helper returns a raw digest plus the native
+v1 projection of that digest. The key stays in the target container. A virgin
+Gateway may initialize its own revision key on its first local config read;
+the response is discarded, never trusted as the pin. Unsupported layouts or
+projection mismatches fail closed. A compatible July patch needs a smoke
+test, not new per-patch DockerManager or Manager binaries.
+
+Each preparation rechecks the target. The Host also checks recently prepared,
+pinned routes for file changes every five seconds, with periodic recapture for
+metadata-preserving replacements. On a new revision, old service leases cannot
+authorize forwarding against the replacement binding. Chat reconnects through
+the normal handshake. A revision change never authorizes changing the mount,
+socket, container identity, version or peer scope within that generation.
+
 ## 预算和可观测性
 
 | 项目 | 默认 |

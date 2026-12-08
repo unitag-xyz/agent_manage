@@ -8,7 +8,7 @@ import stat
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .host_binding import native_path
+from .host_binding import native_path, valid_pin
 from .upload_delivery import OpenClawUploadDelivery
 from .version import config_reader, implementation
 from ...core.errors import APIError
@@ -53,7 +53,13 @@ class OpenClawPlatformHost:
     profile_fields = {"gatewayUrl", "executable", "gatewaySocket", "nativeVersion",
                       "gatewayOrigin", "gatewayOriginDomain", "configRevisionPin", "attachmentUploads", "attachmentInlineFiles"}
     shared_profile_fields = {"gatewayOriginDomain", "nativeVersion"}
-    shared_optional_profile_fields = {"attachmentUploads", "attachmentInlineFiles"}
+    shared_optional_profile_fields = {"attachmentUploads", "attachmentInlineFiles", "configRevisionPin"}
+
+    @staticmethod
+    def allows_profile_refresh(old, new):
+        field = "configRevisionPin"
+        return (valid_pin(old.get(field)) and valid_pin(new.get(field))
+                and {k: v for k, v in old.items() if k != field} == {k: v for k, v in new.items() if k != field})
 
     @staticmethod
     def shared_profile(profile, relay_root):
@@ -91,7 +97,7 @@ class OpenClawPlatformHost:
             raise ValueError("Invalid native version for private relay")
         self.revision_pin = profile.get("configRevisionPin")
         needs_pin = self.native_version and implementation(self.native_version, "revision_pin") is not None
-        if bool(needs_pin) != (self.revision_pin is not None):
+        if bool(needs_pin) != ("configRevisionPin" in profile) or needs_pin and not valid_pin(self.revision_pin):
             raise ValueError("This native version and the trusted configuration revision pin must be registered together")
         gateway = urlsplit(self.gateway_url)
         if (not isinstance(self.origin, str) or gateway.scheme != "ws"
@@ -213,7 +219,7 @@ class OpenClawPlatformHost:
             raise APIError("NOT_READY", "The native relay is unavailable")
 
     async def connect(self, adapter):
-        if (self.native_version == "2026.7.1" and
+        if (self.native_version and implementation(self.native_version, "runtime") == "v2026_7" and
                 self.gateway_socket == f"/run/unitag-chat/r/{self.generation}/openclaw.sock"):
             from functools import partial
             from .v2026_7.host_pairing import enroll

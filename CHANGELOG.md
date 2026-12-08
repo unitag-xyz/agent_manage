@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 1.0.028 - 2026-12-08
+
+- Shared Host Chat2 can open older and newer July OpenClaw containers on
+  the same Host. The binding uses each container's installed version and
+  refreshes its trusted configuration revision when the configuration changes.
+
 ## 1.0.027 - 2026-12-05
 
 - Website delivery checks follow up to three redirects within the assigned
