@@ -40,6 +40,11 @@ class Native:
                     for k in ("PATH", "LANG", "SYSTEMROOT")
                     if k in os.environ
                 }
+                # Managed Host networks reach remote model APIs only through the injected
+                # egress proxy. Do not inherit unrelated process credentials or NODE_OPTIONS.
+                if os.environ.get("NODE_USE_ENV_PROXY") == "1":
+                    env.update({k: os.environ[k] for k in ("NODE_USE_ENV_PROXY", "HTTP_PROXY",
+                                "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy") if k in os.environ})
                 env.update(
                     HOME=str(root),
                     DSH_HOME=str(root / ".dsh"),

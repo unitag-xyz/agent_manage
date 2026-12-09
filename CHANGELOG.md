@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 1.0.030 - 2026-12-10
+
+- DSH Host Chat2 can connect a shared Manager to an existing installed Agent on
+  demand through the mounted release. The native model worker honors the
+  container's configured Node egress proxy. No public DSH port is required.
+
 ## 1.0.029 - 2026-12-09
 
 - Installed DSH Agents discover packaged Skills and can read template guidance,

@@ -8,9 +8,9 @@ from .relay_link import RelayTarget, compatible_manifest, open_bound
 
 
 class DshPlatformHost:
-    # Only the serialized deployment profile (not the grant or WS) supplies the roster.
-    profile_fields = frozenset({"entryBindings"})
-    shared_profile_fields = profile_fields
+    profile_fields = frozenset({"entryBindings", "installationSource"})
+    shared_profile_fields = frozenset()
+    shared_optional_profile_fields = profile_fields
     has_private_relay = False
 
     def __init__(self, profile, mount, relay_root):
@@ -27,6 +27,13 @@ class DshPlatformHost:
             mount,
         )
         rows = profile.get("entryBindings")
+        self.live_roster = "installationSource" in profile
+        if self.live_roster:
+            if (self.socket is None or "entryBindings" in profile
+                    or profile["installationSource"] != "installedRoster"):
+                raise ValueError("Live installation lookup requires a private Host relay")
+            self.bindings = {}
+            return
         fields = ("nativeAgentId", "platformAgentIdentify", "installationId")
         if (
             not isinstance(rows, list)
@@ -82,10 +89,21 @@ class DshPlatformHost:
             await self.probe_shared_relay()
 
     async def verify_grant(self, grant):
-        if not grant.instance_chat or self.bindings.get(grant.native_agent_id) != (
-            grant.agent_identify,
-            grant.installation_id,
-        ):
+        if not grant.instance_chat:
+            raise APIError("FORBIDDEN", "Expected a platform instance grant")
+        if self.live_roster:
+            await self.probe_shared_relay()
+            manifest = self.target.manifest
+            row = manifest["agents"].get(grant.native_agent_id)
+            # VPSManagement authenticates the installation id. The container proves the exact
+            # native/template association; names from the client are never used for resolution.
+            if (manifest.get("installedRoster") is not True or not isinstance(row, dict)
+                    or row.get("templateIdentify") != grant.native_agent_id
+                    or grant.agent_identify != f"{grant.native_agent_id}-{self.instance}"
+                    or not re.fullmatch(r"installation-[1-9][0-9]*", grant.installation_id or "")):
+                raise APIError("FORBIDDEN", "Installed DSH entry does not match the platform grant")
+            return
+        if self.bindings.get(grant.native_agent_id) != (grant.agent_identify, grant.installation_id):
             raise APIError(
                 "FORBIDDEN", "DSH installation is not bound to this instance"
             )

@@ -249,16 +249,28 @@ browser and active run are gone. Do not share the private policy, workspaces
 or attachment directories across tenants. A dedicated container can use the
 same binding with `platformSandbox` instead of the shared relay.
 
-The current DockerManager DSH acceptance bridge accepts a command and returns
-one result; it is not this streaming socket. The image/init and binding publisher
-must expose the socket and roster before rollout; pointing the new adapter at
-the old bridge does not enable it. Static test bindings are not deployment proof.
+For managed Host instances the DockerManager publisher can instead write
+`"installationSource":"installedRoster"` **in place of** `entryBindings`.
+This mode requires the shared private relay. The Manager checks the exact native
+entry and its template against the current container's installed roster and the
+redeemed platform grant for this instance. A display name is not a binding.
+The old static profile remains supported and is never silently upgraded.
+
+The publisher listens on the generation-specific Host socket. On connection
+it re-inspects the running container, label, state mount and read-only Manager
+release and attaches a non-TTY Docker exec to that exact container ID.
+`current/scripts/dsh_chat_link.py` runs as UID 1000 and shares one private
+native relay within the container. This is separate from the image's
+one-command/one-result management bridge. No new container mount, published
+port, provider credential in a Host binding, or per-instance Manager is
+required. The image must have the compatible DSH release and the Host-mounted
+Manager must include the link script.
 
 ## Boundaries
 
 | Behavior | Why it is not advertised |
 | --- | --- |
-| Production Edge + browser | The Manager side of platform redemption and shared-container routing is tested with a simulated Gateway. Real provisioning, exchange and browser rendering are separate release gates. |
+| Production Edge + browser | A local test exercises the actual VPS ticket, Edge WSS, signed Host path, Docker binding and DSH worker. No production deployment or browser rendering is implied. |
 | Other clients' externally created native runs | This profile owns its own sessions; separate Web/CLI sessions do not share that lifecycle. |
 | Browser approval/question cards | Manager events, reconnect reads and scoped writes work. Chat2 needs to consume them; late replies to timed questions require native continued-question projection/resumption. |
 | Other native commands, template refresh | Need explicit operator-granted plugins and a trusted implemented refresh target. Static template IDs are only for display. Do not infer permissions or native refresh from a slug. |

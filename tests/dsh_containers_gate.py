@@ -46,7 +46,7 @@ def guest(instance, generation):
     )
 
 
-def gate(image, dependencies):
+def gate(image, dependencies, native_dependencies="/opt/unitag-dsh-acceptance"):
     repo = Path(__file__).resolve().parents[1]
     label = "dsh-chat2-" + uuid.uuid4().hex[:12]
 
@@ -79,7 +79,7 @@ def gate(image, dependencies):
             "-e",
             "PYTHONDONTWRITEBYTECODE=1",
             "-e",
-            "DSH_TEST_DEPENDENCIES=/opt/unitag-dsh-acceptance",
+            f"DSH_TEST_DEPENDENCIES={native_dependencies}",
             "--entrypoint",
             "python3",
         ]
@@ -138,5 +138,6 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--image", required=True)
         parser.add_argument("--deps-volume", required=True)
+        parser.add_argument("--native-dependencies", default="/opt/unitag-dsh-acceptance")
         args = parser.parse_args()
-        gate(args.image, args.deps_volume)
+        gate(args.image, args.deps_volume, args.native_dependencies)
