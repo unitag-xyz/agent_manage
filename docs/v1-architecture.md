@@ -1,7 +1,7 @@
 # Agent Manager 1.0 架构
 
 当前处于 API 1.0 接入验证阶段。旧 CLI 入口与参数继续保留，发布记录和升级限制见 [CHANGELOG.md](../CHANGELOG.md)。
-这是已讨论方案的仓库实现说明；完整产品设想中的远程 Manager、DSH、评测、分享和 Site 不计入本次实现能力。
+这是仓库实现说明。DSH 的[专用实例和共享 Manager 私有转接](dsh-chat2.md)已提供本地验收；真实 Host 发布绑定和公网浏览器尚未验收。评测、分享和 Site 不计入本次实现能力。
 
 ## 依赖与边界
 
@@ -59,12 +59,12 @@ agent_manage/
     │       ├── adapter.py               # 统一方法、对象归属、能力声明
     │       ├── gateway.py               # OpenClaw 原生 Gateway 连接
     │       └── projection.py            # 原生消息到 v1 数据结构
-    └── dsh/                             # 未来接入时的目录示例
+    └── dsh/                             # 仅显式登记的独立本地 Runtime
         ├── factory.py
-        └── <version_family>/
+        └── v0_2_2_rc1/
             ├── adapter.py
             ├── client.py
-            └── projection.py
+            └── worker.mjs               # 对接 DSH 原生会话、事件和审批
 ```
 
 1. **按底座和版本范围建目录。** 每个底座在 `adapters/<engine>/factory.py` 提供自己的工厂，并在 `registry.py` 注册。包括 DSH 在内，首个实现也放在 `adapters/<engine>/<version_family>/`。该目录内的 `adapter.py` 实现统一接口，`client.py` 或 `gateway.py` 调用原生协议，`projection.py` 转换消息和事件。
@@ -124,6 +124,6 @@ SQLite 使用 WAL + FULL 同步，状态目录 0700、数据库/密钥 0600；�
 
 当前不承诺事件重放、历史与实时之间的原子 watermark、恰好一次原生模型运行或跨系统事务。
 消息 ID 无法与历史关联时显式 `correlation: unresolved`，前端以历史快照校正，不能按正文盲目去重。
-DSH、新版 OpenClaw、远程连接、分享、Site、记忆编排和评测均留在独立扩展边界，能力表返回 unsupported。
+不匹配已验证版本的 DSH 和 OpenClaw 不自动回退。远程连接、分享、Site、记忆编排和评测不在此适配范围。
 
 生产迁移顺序仍是：只读历史/媒体 → 离线最小闭环验证 → 灰度实时流 → 管理写操作。旧 Chat WSS 本次没有改动。

@@ -18,6 +18,7 @@ from .store import Store, canonical
 from .runtime import CURRENT_WRITE_GUARD
 
 LOG = logging.getLogger("agent_manage.api")
+MAX_REQUEST = 1024 * 1024
 MAX_ATTACHMENT_REQUEST = 24 * 1024 * 1024
 MAX_INLINE_ATTACHMENT_BASE64 = 23 * 1024 * 1024
 
@@ -381,6 +382,9 @@ class Service:
             self.store.finish(operation_id, "running")
             adapter = self.adapter(params["runtimeId"])
             native_params = {**params, "_operationId": operation_id}
+            native_params.pop("_dshSetupJob", None)
+            if method == "runs.create" and "_dshSetupJob" in lease.context:
+                native_params["_dshSetupJob"] = lease.context["_dshSetupJob"]
             if method == "runs.create" and params.get("attachments"):
                 # Older clients supplied the basename in relativePath for standalone files.
                 native_params["attachments"] = [{key: value for key, value in item.items() if key != "relativePath"}
@@ -453,7 +457,8 @@ class Service:
             run_ready = result["methods"].get("runs.create", {}).get("readiness") == "ready"
             inline_files = self.native_inline_files(adapter, lease) if platform and run_ready else None
             policy = getattr(adapter, "inline_attachments", None)
-            if (policy is not None and getattr(adapter, "instance_chat", False) and "*" in lease.context["agentIds"]
+            if (policy is not None and (getattr(adapter, "instance_chat", False) or getattr(adapter, "local_inline_images", False))
+                    and "*" in lease.context["agentIds"]
                     and result["methods"]["runs.create"]["authorized"]):
                 result["attachments"] = {"mode": "inline",
                     "maxBase64Bytes": MAX_INLINE_ATTACHMENT_BASE64, "maxImageBytes": policy.max_image_bytes,
@@ -464,6 +469,9 @@ class Service:
                                                  maxImageCount=inline_files.max_image_count)
                 else:
                     result["attachments"]["maxCount"] = MAX_INLINE_ATTACHMENT_COUNT
+                if not platform and getattr(adapter, "local_inline_images", False):
+                    result["attachments"].update(maxRequestBytes=MAX_REQUEST,
+                        maxBase64Bytes=MAX_REQUEST, maxImageBytes=min(policy.max_image_bytes, MAX_REQUEST * 3 // 4))
             upload_supported = self.uploads_allowed(uploads, adapter, lease) and adapter.upload_delivery.available()
             result["methods"]["attachments.prepare"] = {
                 "support": "adapted" if upload_supported else "unsupported",
@@ -498,7 +506,7 @@ class Service:
         if method.startswith("events.") or method in ("sessions.subscribe", "sessions.unsubscribe"):
             raise APIError("TRANSPORT_REQUIRED", "Subscriptions require WebSocket transport")
         result = await adapter.invoke(method, params)
-        if method == "agents.list" and "*" not in lease.context["agentIds"]:
+        if method in ("agents.list", "chat.sidebar") and "*" not in lease.context["agentIds"]:
             result["items"] = [item for item in result["items"] if item["agentId"] in lease.context["agentIds"]]
         return result
 

@@ -35,7 +35,7 @@ class LeaseAuthority:
         self.store, self.audience = store, audience
 
     def issue_ticket(self, *, issuer, subject, runtime_ids, actions, agent_ids=None,
-                     tenant_id=None, ttl_seconds=60, lease_seconds=300, authz_version=1):
+                     tenant_id=None, ttl_seconds=60, lease_seconds=300, authz_version=1, setup_job=None):
         if not issuer or not subject or not runtime_ids or not actions:
             raise ValueError("An explicit principal and scope are required")
         if agent_ids is not None and not agent_ids:
@@ -47,6 +47,8 @@ class LeaseAuthority:
                    "actions": list(actions), "agentIds": list(agent_ids or ["*"]),
                    "authzVersion": authz_version, "leaseSeconds": lease_seconds}
         ticket = secrets.token_urlsafe(32)
+        if setup_job is not None:
+            context["_dshSetupJob"] = setup_job
         with self.store.connect() as db:
             db.execute("DELETE FROM tickets WHERE expires<?", (now_ms(),))
             db.execute("INSERT INTO tickets VALUES(?,?,?)", (token_hash(ticket), now_ms() + ttl_seconds * 1000, canonical(context)))

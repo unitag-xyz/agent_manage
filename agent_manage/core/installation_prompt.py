@@ -5,7 +5,8 @@ from urllib.parse import urlsplit
 from .agent_installations import PRE_HOOK_CONTINUATION, website_url
 
 
-def installation_prompt(instance, installation, agent, inputs, *, repair_after, public_path, runtime_hint=None):
+def installation_prompt(instance, installation, agent, inputs, *, repair_after, public_path, runtime_hint=None,
+                        hook_hint=None):
     parts = [f"Install in the bound Agent workspace (instanceIdentify: {instance}; "
              f"installationId: {installation}; native Agent: {agent}"
              + (f"; publicPath: {urlsplit(website_url(instance, public_path)).path}" if public_path else "")
@@ -24,7 +25,9 @@ def installation_prompt(instance, installation, agent, inputs, *, repair_after, 
     parts.append("Compatibility fallback only if the package has no app-model setup: configure Dola AIGateway "
                  "provider 'official', exact model 'deepseek-v4-flash', via the app's supported private input "
                  "before the hook. Never send keys to package URLs.")
-    if "install.sh" in inputs:
+    if hook_hint:
+        parts.append(hook_hint(inputs, repair_after))
+    elif "install.sh" in inputs:
         command = (f"python3 /opt/unitag-agent-manager/current/scripts/agentctl.py agent-install "
                    f"--if-needed --installation-id {installation} --agent {agent}")
         if repair_after > 0:

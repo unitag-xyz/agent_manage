@@ -21,6 +21,7 @@ agent_manage = [
     "homepage_template/assets/*", "homepage_template/examples/*.html",
 ]
 "agent_manage.adapters.openclaw.v2026_7" = ["*.mjs"]
+"agent_manage.adapters.dsh.v0_2_2_rc1" = ["*.mjs"]
 
 [project.scripts]
 agent-manage = "agent_manage.cli:main"

@@ -13,7 +13,7 @@ from .installation_prompt import installation_prompt
 
 class InstallationDispatcher:
     def __init__(self, installations, chat_service, lease, runtime_id, agent_id, agent_binding, native_agent_id=None,
-                 *, runtime_hint=None):
+                 *, runtime_hint=None, dsh_setup=False, hook_hint=None):
         self.installations = installations
         self.chat = chat_service
         self.lease = lease
@@ -22,6 +22,8 @@ class InstallationDispatcher:
         self.agent_binding = agent_binding
         self.native_agent_id = native_agent_id
         self.runtime_hint = runtime_hint
+        self.hook_hint = hook_hint
+        self.dsh_setup = dsh_setup
         self._writes = set()
 
     async def _call(self, method, **params):
@@ -68,7 +70,7 @@ class InstallationDispatcher:
         def instructions():
             return installation_prompt(instance, installation, self.native_agent_id or self.agent_binding, inputs,
                                        repair_after=row["repair_after"], public_path=row["public_path"],
-                                       runtime_hint=self.runtime_hint)
+                                       runtime_hint=self.runtime_hint, hook_hint=self.hook_hint)
 
         def advance(next_phase, **kwargs):
             return self.installations.advance(instance, installation, phase, next_phase,
@@ -137,7 +139,7 @@ class InstallationDispatcher:
             if result.get("observation") == "known":
                 if result.get("status") == "completed":
                     docs_only = tuple(inputs) == ("install.md",) and not row["public_path"]
-                    if (phase == "running" and "install.sh" in inputs and row["repair_after"] <= 0
+                    if (phase == "running" and ("install.sh" in inputs or self.dsh_setup) and row["repair_after"] <= 0
                             and hook_not_started and await hook_not_started()):
                         if row["repair_after"] == PRE_HOOK_CONTINUATION:
                             advance("failed", error_code="INSTALL_HOOK_NOT_STARTED")
@@ -145,7 +147,7 @@ class InstallationDispatcher:
                             self.installations.continue_before_hook(instance, installation, row["thread_id"], row["run_id"])
                     else:
                         supervised = docs_only and task_record and await task_record()
-                        advance("installed" if docs_only and not supervised else "verifying")
+                        advance("installed" if docs_only and not supervised and not self.dsh_setup else "verifying")
                 elif result.get("status") in ("failed", "cancelled", "timed_out") and (
                         result["status"] == "failed" and "install.sh" in inputs or task_record and await task_record()):
                     # A Gateway error reply is not the outcome of the managed install/start hook.

@@ -1,0 +1,15 @@
+{
+  "packageNginx": true,
+  "protectedPath": "api/charts",
+  "healthPath": "api/health",
+  "clientAssets": {
+    "web/public/index.html": {
+      "sha256": "00d317564a4f22dd9d1314d2f631af918f63164399e3fad4cc0737eda04d7ca9",
+      "references": {"href=\"/style.css\"":1,"src=\"/app.js\"":1,"href=\"/\"":1}
+    },
+    "web/public/app.js": {
+      "sha256": "d62840d1ba4948e613bda31dffec2cc919acaf3a4667ec1a01eadaa43fb09e29",
+      "references": {"'/api/":17}
+    }
+  }
+}

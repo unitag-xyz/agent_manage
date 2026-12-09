@@ -230,5 +230,5 @@ Gateway 的累计 message 和只有 deltaText 的流都适配；tool/thinking �
 方法分别返回 `support`、`readiness`、`authorized`。Gateway 未连接是 not_connected，不是功能不存在。
 当前按实际 package.json 检测 July 家族，2026.7.1-2 完成真实协议测试；其他补丁只表示可尝试的家族适配，validation=unverified。
 已注册底座的版本无匹配实现时，`capabilities.get` 返回实际探测版本、`adapter: null` 和未支持的底座能力。底座读写操作返回 `UNSUPPORTED_VERSION`。接口实现与版本目录规则见 [新底座与版本适配](v1-architecture.md#新底座与版本适配)。
-未实现的任务队列、审批、记忆管理、分享、Site、DSH 和远程管理明确 unsupported。
+DSH Runtime 支持会话级的一次性审批和阻塞式结构化问答，见 [DSH 方法、事件和平台接入边界](dsh-chat2.md)。OpenClaw 不声明这两组方法。未实现的任务队列、记忆管理、分享、Site 和远程管理明确 unsupported。
 `dola.shares.*` 将独立管理脱敏内容快照与撤销；`dola.sites.*` 将独立登记/发布网站，登记成功不等于部署成功或公网可达。

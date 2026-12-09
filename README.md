@@ -10,6 +10,7 @@
 - [接口、鉴权、消息与事件合同](docs/v1-api.md)
 - [部署、验证与恢复](docs/v1-operations.md)
 - [独立服务配置示例](examples/v1-server.json)
+- [DSH 0.2.2-rc.1：本地 Chat2 接入、审批与限制](docs/dsh-chat2.md)
 
 ```bash
 python3 -m pip install '.[server]'

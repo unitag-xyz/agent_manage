@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+## 1.0.029 - 2026-12-09
+
+- Installed DSH Agents discover packaged Skills and can read template guidance,
+  write scoped project source and deliver HTML/files through authorized resources.
+  Dynamic build, browser preview and public website deployment remain unsupported.
+
+- DSH setup runs now use the common installation instructions, read and adapt
+  verified package sources, and resume a known failed hook in the same Chat2
+  thread. Ordinary chat runs do not receive installation tools.
+
+- The experimental DSH setup runner can serve a root-based website at its
+  assigned prefix without replacing the instance root. The original Ziwei
+  0.1.3 package keeps its native login; a broken asset no longer passes
+  website verification. Production order provisioning is not enabled.
+
+- DSH Host installations can use the existing provisioning CLI names for first
+  install, add, retry/repair and verified template refresh. Managed Chat2 rosters
+  discover additions without stopping a streaming turn.
+
+- Experimental private Manager Chat2 support for explicitly registered, isolated
+  DSH 0.2.2-rc.1 runtimes, including a generation-bound shared Host relay,
+  instance-scoped binary uploads, structured questions, native compact and
+  per-thread token history. See `docs/dsh-chat2.md` for gates and limitations.
+
 ## 1.0.028 - 2026-12-08
 
 - Shared Host Chat2 can open older and newer July OpenClaw containers on

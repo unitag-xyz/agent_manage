@@ -7,6 +7,8 @@ from .base import PlatformHost
 from .execution import LocalExecution, LocalOptions
 from .openclaw.factory import create_adapter as create_openclaw_adapter, create_local as open_local, validate_cli
 from .openclaw.platform_host import OpenClawPlatformHost
+from .dsh.factory import create_adapter as create_dsh_adapter, create_local as open_dsh_local
+from .dsh.platform_host import DshPlatformHost
 
 
 @dataclass(frozen=True)
@@ -19,6 +21,7 @@ class EngineDriver:
 
 DEFAULT_ENGINE = "openclaw"
 ENGINES = {DEFAULT_ENGINE: EngineDriver(open_local, create_openclaw_adapter, OpenClawPlatformHost, validate_cli)}
+ENGINES["dsh"] = EngineDriver(open_dsh_local, create_dsh_adapter, DshPlatformHost)
 
 
 def resolve_engine(engine):

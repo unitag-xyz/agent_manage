@@ -65,6 +65,10 @@ METHODS = {
     "runs.get": Method(False, "run", ("runId",)),
     "runs.lookup": Method(False, "thread", ("threadId", "clientRequestId")),
     "runs.cancel": Method(True, "run", ("runId",)),
+    "approvals.list": Method(False, "thread", ("threadId",)),
+    "approvals.resolve": Method(True, "thread", ("threadId", "approvalId", "decision")),
+    "questions.list": Method(False, "thread", ("threadId",)),
+    "questions.answer": Method(True, "thread", ("threadId", "questionId", "answers")),
     "operations.get": Method(scope="operation", required=("operationId",)),
     "operations.list": Method(scope="owned_operations"),
     "operations.lookup": Method(scope="owned_operations", required=("clientRequestId",),
@@ -81,10 +85,11 @@ INSTANCE_CHAT_ADDITIONS = frozenset({
     "usage.status", "usage.cost", "sessions.usage", "sessions.usage.timeseries", "sessions.usage.logs",
     "commands.list", "tasks.list", "tasks.get", "tasks.cancel", "threads.delete", "threads.reset",
     "sessions.subscribe", "sessions.unsubscribe", "resources.get", "attachments.prepare",
+    "approvals.list", "approvals.resolve", "questions.list", "questions.answer",
 })
 
 FUTURE_METHODS = ("targets.register", "environments.create", "runtimes.install", "projects.list",
-                  "memories.list", "approvals.resolve", "queues.enqueue", "usage.get",
+                  "memories.list", "queues.enqueue", "usage.get",
                   "artifacts.register", "dola.shares.create", "dola.sites.register")
 
 

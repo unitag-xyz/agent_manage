@@ -16,12 +16,11 @@ from aiohttp import web, WSMsgType
 from . import __version__
 from .core.attachment_uploads import AttachmentUploads, CHUNK_BYTES
 from .core.errors import APIError
-from .core.service import MAX_ATTACHMENT_REQUEST, Service
+from .core.service import MAX_ATTACHMENT_REQUEST, MAX_REQUEST, Service
 from .core.store import canonical
 from .adapters.base import ThreadWatchRuntime
 from .adapters.registry import create_runtime_adapter
 
-MAX_REQUEST = 1024 * 1024
 MAX_RESPONSE = 8 * 1024 * 1024
 SERVICE = web.AppKey("service", Service)
 

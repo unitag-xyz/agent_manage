@@ -110,7 +110,7 @@ class OpenClawRuntime(RuntimeAdapter):
         native_methods = (self.gateway.hello or {}).get("features", {}).get("methods") if self.gateway else None
         methods = {}
         for method in [*METHODS, *FUTURE_METHODS]:
-            support = "adapted" if method in METHODS else "unsupported"
+            support = "adapted" if method in METHODS and method not in {"approvals.list", "approvals.resolve", "questions.list", "questions.answer"} else "unsupported"
             if ((self.host_binding and (method not in HOST_CHAT_METHODS | HOST_CORE_METHODS
                                         or method in HOST_INSTANCE_ONLY and not self.host_binding.instance_chat))
                     or (method == "chat.sidebar" and not self.host_binding)

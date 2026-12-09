@@ -1,6 +1,7 @@
 """Bounded per-Host scheduler for durable installation dispatch."""
 
 import asyncio
+import hashlib
 import logging
 import json
 import re
@@ -70,6 +71,40 @@ async def run_installation_batch(store, pools, probe):
                 path, baseline = row["public_path"], row["baseline_sha256"]
                 inputs = row["inputs"].split(",")
                 if not pools.admits(instance, row["generation"]):
+                    return
+                pool = pools.select(instance, row["generation"])
+                dsh = getattr(pool, "engine", None) == "dsh"
+                if dsh and row["phase"] == "verifying":
+                    from .adapters.dsh.setup_job import job_key, status
+                    key = job_key(instance, row["generation"], installation, row["native_agent_id"], row["package_sha256"])
+                    try:
+                        receipt = await status(key)
+                    except (OSError, ValueError, TimeoutError):
+                        receipt = {}
+                    if not isinstance(receipt, dict):
+                        receipt = {}
+                    state = receipt.get("status")
+                    site_digest = receipt.get("siteDigest")
+                    verified = (not path or state == "complete" and receipt.get("sitePrefix") == path and
+                                isinstance(site_digest, str) and re.fullmatch(r"[0-9a-f]{64}", site_digest)
+                                and await verify_installation_website(probe, instance, path, site_digest, baseline))
+                    if not pools.admits(instance, row["generation"]):
+                        return
+                    if state == "complete" and verified:
+                        await asyncio.to_thread(store.advance, instance, installation, "verifying", "installed",
+                                                website_verified=bool(path), expected_repair=row["repair_after"])
+                    elif state == "repairable" and type(receipt.get("attempt")) is int and receipt["attempt"] > 0:
+                        fingerprint = json.dumps([receipt.get("exitCode"), receipt.get("diagnostic")], sort_keys=True)
+                        await asyncio.to_thread(store.schedule_repair, instance, installation, row["thread_id"],
+                                                row["run_id"], receipt["attempt"], hashlib.sha256(fingerprint.encode()).hexdigest())
+                    elif state == "failed":
+                        await asyncio.to_thread(store.advance, instance, installation, "verifying", "failed",
+                                                error_code="INSTALL_TASK_FAILED", expected_repair=row["repair_after"])
+                    else:
+                        code = ("INSTALL_HOOK_NOT_STARTED" if state == "ready" else "INSTALL_WEBSITE_UNVERIFIED"
+                                if state == "complete" and path else "INSTALL_RECEIPT_TIMEOUT")
+                        await asyncio.to_thread(store.await_verification, row, "package", code,
+                                                2100 if state == "running" else 120)
                     return
                 async def task_record():
                     host = pools.select(instance, row["generation"]).host
@@ -157,13 +192,25 @@ async def run_installation_batch(store, pools, probe):
                     if baseline is None:
                         return
                     await asyncio.to_thread(store.record_website_baseline, instance, installation, baseline)
+                async def not_started():
+                    if not dsh:
+                        return await _hook_not_started(pools, row)
+                    from .adapters.dsh.setup_job import job_key, status
+                    key = job_key(instance, row["generation"], installation, row["native_agent_id"], row["package_sha256"])
+                    try:
+                        receipt = await status(key)
+                    except (ValueError, OSError, TimeoutError):
+                        return False
+                    return (isinstance(receipt, dict) and receipt.get("status") == "ready"
+                            and pools.admits(instance, row["generation"]))
                 async with host_installation_session(
                     pools, store, instance=instance, generation=row["generation"],
                     native_agent_id=row["native_agent_id"], agent_binding=row["agent_binding"],
+                    installation=installation,
                 ) as dispatcher:
                     state = await dispatcher.tick(instance, installation, inputs,
-                                                  hook_not_started=lambda: _hook_not_started(pools, row),
-                                                  task_record=task_record)
+                                                  hook_not_started=not_started,
+                                                  task_record=None if dsh else task_record)
                     # Keep the internal lease alive until any Manager write it just accepted has settled.
                     if state["phase"] in ("waitingForRuntime", "dispatching"):
                         await dispatcher.settle_submission()
