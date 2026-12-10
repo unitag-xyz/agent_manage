@@ -123,7 +123,7 @@ class SkillManagementTest(unittest.TestCase):
                 raise OSError("simulated swap failure")
             return real_replace(path, target)
 
-        with patch("agent_manage.adapters.openclaw.skill_management.shutil.copytree", side_effect=OSError("copy failure")):
+        with patch("agent_manage.skill_installation.shutil.copytree", side_effect=OSError("copy failure")):
             with self.assertRaises(OSError):
                 self.manager.add_skill(request)
         with patch.object(Path, "replace", fail_install):

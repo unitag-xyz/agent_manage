@@ -75,11 +75,10 @@ async def run_installation_batch(store, pools, probe):
                 pool = pools.select(instance, row["generation"])
                 dsh = getattr(pool, "engine", None) == "dsh"
                 if dsh and row["phase"] == "verifying":
-                    from .adapters.dsh.setup_job import job_key, status
-                    key = job_key(instance, row["generation"], installation, row["native_agent_id"], row["package_sha256"])
+                    from .adapters.dsh.setup_job import status
                     try:
-                        receipt = await status(key)
-                    except (OSError, ValueError, TimeoutError):
+                        receipt = await status(pool,row)
+                    except (APIError, OSError, ValueError, TimeoutError):
                         receipt = {}
                     if not isinstance(receipt, dict):
                         receipt = {}
@@ -195,11 +194,10 @@ async def run_installation_batch(store, pools, probe):
                 async def not_started():
                     if not dsh:
                         return await _hook_not_started(pools, row)
-                    from .adapters.dsh.setup_job import job_key, status
-                    key = job_key(instance, row["generation"], installation, row["native_agent_id"], row["package_sha256"])
+                    from .adapters.dsh.setup_job import status
                     try:
-                        receipt = await status(key)
-                    except (ValueError, OSError, TimeoutError):
+                        receipt = await status(pool,row)
+                    except (APIError, ValueError, OSError, TimeoutError):
                         return False
                     return (isinstance(receipt, dict) and receipt.get("status") == "ready"
                             and pools.admits(instance, row["generation"]))

@@ -62,7 +62,11 @@ class Relay:
         self.runtime, self.generation, self.peer_uid = runtime, generation, peer_uid
         self.root = ctx.state_dir
         self.writer = None
-        self.native = Native(ctx, cfg, self.event, self.lost)
+        self.native = Native(ctx, cfg, self.event, self.lost, instance_shell=(
+            Path(policy) == Path("/var/lib/unitag-dsh/chat2.json") and os.geteuid() == os.getuid() == 1000
+            and os.getegid() == os.getgid() == 1000 and os.environ.get("UNITAG_AGENT_MANAGER_ENGINE") == "dsh"
+            and os.environ.get("UNITAG_AGENT_MANAGER_RUNTIME") == "container" and Path("/.dockerenv").is_file()
+        ))
 
     async def event(self, frame):
         w = self.writer
@@ -171,6 +175,13 @@ class Relay:
                         for t in p["tokens"]:
                             drop(t)
                         result = {}
+                    elif m == "setup.status":
+                        from .v0_2_2_rc1.instance_setup import identity, request
+                        key, _ = identity(self.runtime, self.generation, p["installation"], p["agent"], p["sha256"])
+                        try:
+                            result = await asyncio.to_thread(request, key, {"op":"status"})
+                        except FileNotFoundError:
+                            raise APIError("NOT_FOUND", "Installation receipt unavailable")
                     elif m == "installed.catalog" and not p and self.manifest.get("installedRoster"):
                         self.manifest["agents"] = result = await self.native.installed_catalog()
                     elif m in NATIVE:

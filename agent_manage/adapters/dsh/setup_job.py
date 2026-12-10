@@ -1,12 +1,7 @@
 """Private capability for one Host-accepted DSH installation, never a Chat2 parameter."""
 
-import asyncio
 import hashlib
 import json
-from pathlib import Path
-
-
-DIRECTORY = Path("/run/unitag-setup")
 
 
 def installation_tools(inputs, repair):
@@ -14,8 +9,9 @@ def installation_tools(inputs, repair):
     return (docs + "Use setup_read and setup_edit on relevant package source in the bound DSH installer workspace. "
             "Use the returned sha256 to replace a file. For a document-only package you may create install.sh "
             "with sha256=absent if its documented steps need commands. Never read runtime credentials. "
-            "Use setup_status if environment details are needed: appPort is the private port; appModelInputs "
-            "means MODEL_BASE_URL, MODEL_API_KEY and MODEL_NAME are available privately to the hook. "
+            "Run the hook as the ordinary user of this instance in the installed Agent workspace. "
+            "For a website hook PORT and UNITAG_PUBLIC_PATH are assigned by the installer; configured model "
+            "inputs use MODEL_BASE_URL, MODEL_API_KEY and MODEL_NAME. "
             "Reference their environment names rather than reading their values into Chat. "
             "do not invent missing settings, touch chat defaults, or put secrets in tools. The Host owns nginx "
             "and mounts the app at the assigned prefix; use UNITAG_PUBLIC_PATH when adapting client URLs. "
@@ -32,13 +28,14 @@ def job_key(instance, generation, installation, agent, digest):
     return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()[:32]
 
 
-async def status(key):
-    async with asyncio.timeout(3):
-        reader, writer = await asyncio.open_unix_connection(DIRECTORY / (key + ".sock"), limit=512)
-        try:
-            writer.write(b"status\n")
-            await writer.drain()
-            return json.loads(await reader.readline())
-        finally:
-            writer.close()
-            await writer.wait_closed()
+async def status(pool, row):
+    instance = row["instance_id"]
+    await pool.acquire()
+    try:
+        service = await pool.runtime_service()
+        adapter = service.adapter(instance)
+        await pool.host.connect(adapter)
+        return await adapter.client.exchange("setup.status", {
+            "installation":row["installation_id"], "agent":row["native_agent_id"], "sha256":row["package_sha256"]})
+    finally:
+        await pool.release()

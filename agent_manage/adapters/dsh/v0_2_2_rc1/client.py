@@ -7,10 +7,30 @@ import re
 from pathlib import Path
 
 from ....core.errors import APIError
+from ....settings import MODEL_GATEWAY_CONFIGS
+from urllib.parse import quote, unquote
+
+
+def image_policy(config):
+    selected = config.get("model", {}).get("baseUrl")
+    if not isinstance(selected, str):
+        return None
+    for gateway in MODEL_GATEWAY_CONFIGS.values():
+        match = re.fullmatch(re.escape(gateway.origin) + r"/aigateway/([^/]+)/v1", selected)
+        if not match:
+            continue
+        shop = unquote(match[1])
+        if not shop or shop in (".", "..") or not all(c >= " " and c not in "/\\\x7f" for c in shop):
+            return None
+        if quote(shop, safe="") != match[1]:
+            return None
+        return {"catalog":gateway.model_catalog_url(shop), "shop":selected, "default":gateway.base_url,
+                "quality":config.get("imageQuality", "low")}
+    return None
 
 
 class Native:
-    def __init__(self, context, config, event, lost):
+    def __init__(self, context, config, event, lost, *, instance_shell=False):
         self.ctx, self.config, self.event, self.lost = context, config, event, lost
         self.proc = self.reader = self.lockfile = None
         self.start_lock = asyncio.Lock()
@@ -18,6 +38,7 @@ class Native:
         self.roster_stamp = None
         self.pending = {}
         self.serial = 0
+        self.instance_shell = instance_shell
 
     async def start(self):
         async with self.start_lock:
@@ -45,6 +66,11 @@ class Native:
                 if os.environ.get("NODE_USE_ENV_PROXY") == "1":
                     env.update({k: os.environ[k] for k in ("NODE_USE_ENV_PROXY", "HTTP_PROXY",
                                 "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy") if k in os.environ})
+                if self.instance_shell:
+                    env["UNITAG_DSH_INSTANCE_SHELL"] = "1"
+                    env.update({k: os.environ[k] for k in ("HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","NO_PROXY",
+                        "http_proxy","https_proxy","all_proxy","no_proxy","PLAYWRIGHT_BROWSERS_PATH","CHROMIUM_PATH",
+                        "NODE_EXTRA_CA_CERTS","SSL_CERT_FILE","REQUESTS_CA_BUNDLE") if k in os.environ})
                 env.update(
                     HOME=str(root),
                     DSH_HOME=str(root / ".dsh"),
@@ -71,7 +97,8 @@ class Native:
             try:
                 await self.exchange(
                     "boot", {**{k: self.config[k] for k in ("agents", "model", "key")},
-                             "installedRoster": self.config.get("installedRoster") is True}
+                             "installedRoster": self.config.get("installedRoster") is True,
+                             "publicBaseUrl": self.config.get("publicBaseUrl"), "imagePolicy":image_policy(self.config)}
                 )
             except BaseException:
                 await self.close()

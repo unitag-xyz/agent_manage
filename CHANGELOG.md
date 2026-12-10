@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+## 1.0.031 - 2026-12-10
+
+- Script-bearing DSH Host orders can run the hook as the ordinary user of the purchased
+  instance. The installation thread and Host share the existing generation-bound DSH link.
+  Replayed starts reuse the durable attempt rather than rerunning the hook. Managed websites
+  require an image with the managed-sites nginx include and an independent Host URL check.
+
+- Shell commands in installed DSH Agent chats run without a per-command approval as the ordinary
+  user in the Agent's actual instance workspace with the instance network.
+  Dependency installs and site changes apply directly; background jobs can be
+  polled or cancelled from the originating session. No offline shell runner is required.
+
+- Installed DSH Agent chats discover platform/instance skills, runtime information,
+  bounded memory and session tools, native goals/plans, and public text fetch through
+  the configured Host proxy. Profile updates and immutable static HTML publication
+  require approval. Dola image generation is separately approval-gated and routes
+  from the trusted shop catalog; offline Chromium preview requires a private renderer.
+- DSH provisioning seeds the website homepage without replacing existing content,
+  supports the existing per-Agent and common add-skill CLI, and can verify installed
+  binary prerequisites without executing template-supplied dependency commands.
+
+- Installed DSH agents with no Chat2 history now have a first conversation on
+  discovery. Opening it loads the configured model without sending a message.
+
 ## 1.0.030 - 2026-12-10
 
 - DSH Host Chat2 can connect a shared Manager to an existing installed Agent on

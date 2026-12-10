@@ -1,5 +1,6 @@
 """Host-owned Chat session for an installation, independent of browser connections."""
 
+import asyncio
 from contextlib import asynccontextmanager
 from functools import partial
 
@@ -20,9 +21,8 @@ async def host_installation_session(pools, installations, *, instance, generatio
     setup_key = None
     if pool.engine == "dsh" and installation:
         from .adapters.dsh.setup_job import installation_tools, job_key
-        row = installations.get(instance, installation)
-        if not row or row["agent_binding"] != agent_binding or not pool.host.bindings.get(native_agent_id):
-            raise APIError("FORBIDDEN", "Installation has no current DSH Agent binding")
+        row = await asyncio.to_thread(installations.get_dispatch, instance, installation)
+        await pool.host.verify_setup_target(row, native_agent_id, agent_binding)
         setup_key = job_key(instance, generation, installation, native_agent_id, row["package_sha256"])
     elif pool.engine != "openclaw":
         raise APIError("UNSUPPORTED", "No Host installation adapter for this runtime")
@@ -31,21 +31,20 @@ async def host_installation_session(pools, installations, *, instance, generatio
         # The instance Chat ledger, not an Agent-specific ledger, is what Chat2 watches.
         service = await pool.runtime_service()
         adapter = service.adapter(instance)
-        platform_agent, installed_id = ((agent_binding, agent_binding) if not setup_key
-                                        else pool.host.bindings[native_agent_id])
-        if setup_key and agent_binding not in (platform_agent, installed_id, native_agent_id):
-            raise APIError("FORBIDDEN", "DSH installation target differs from trusted binding")
-        target = PlatformChatGrant("host-installer", "host-installer", instance, instance, generation,
-                                   platform_agent, native_agent_id, installed_id, _ACTIONS, 0,
-                                   instance_chat=True)
-        workspace = await pool.host.verify_grant(target)
-        agent_id = await pool.host.resolve_grant_agent(adapter, service.read_workers, target)
+        if setup_key:
+            agent_id = adapter.store.object_id("agent", instance, native_agent_id)
+            workspace = None
+        else:
+            target = PlatformChatGrant("host-installer", "host-installer", instance, instance, generation,
+                                       agent_binding, native_agent_id, agent_binding, _ACTIONS, 0, instance_chat=True)
+            workspace = await pool.host.verify_grant(target)
+            agent_id = await pool.host.resolve_grant_agent(adapter, service.read_workers, target)
         await pool.host.connect(adapter)
         if not pools.admits(instance, generation):
             raise APIError("RUNTIME_MISMATCH", "Installation runtime binding is no longer current")
         ticket = service.auth.issue_ticket(
-            issuer=target.issuer, subject=target.subject, tenant_id=target.tenant_id,
-            runtime_ids=[instance], agent_ids=[agent_id], actions=target.actions,
+            issuer="host-installer", subject="host-installer", tenant_id=instance,
+            runtime_ids=[instance], agent_ids=[agent_id], actions=_ACTIONS,
             **({"setup_job": setup_key} if setup_key else {}))
         lease = service.auth.redeem(ticket)
         try:

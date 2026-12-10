@@ -166,8 +166,11 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
         await self.provider.start_server()
         self.addAsyncCleanup(self.provider.close)
         home = self.root / "native"
-        home.mkdir(mode=0o700)
-        cfg = home / "policy.json"
+        in_instance = self._testMethodName == "test_bound_setup_wss" and os.environ.get("DSH_SETUP_ARCHIVE")
+        if in_instance:
+            home = Path("/var/lib/unitag-dsh")
+        home.mkdir(mode=0o700,exist_ok=bool(in_instance))
+        cfg = home / ("chat2.json" if in_instance else "policy.json")
         cfg.write_text(
             json.dumps(
                 {
@@ -199,12 +202,14 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
             helper = Path(execution.__file__).with_name("install_host.py")
             cli = json.loads(subprocess.check_output([sys.executable, "-I", str(helper), str(home),
                 "create-instance", self.agent, self.agent, str(source), self.digest, "local-setup"],
-                env={**os.environ, "UNITAG_HOST_INSTALL_HANDOFF":"1"}))
+                env={**os.environ, "UNITAG_HOST_INSTALL_HANDOFF":"1","UNITAG_DSH_INSTALL_INSTANCE":"one",
+                     "UNITAG_DSH_INSTALL_GENERATION":"a"*64}))
             [self.handoff] = cli["result"]["installationHandoff"]
             config = json.loads(cfg.read_text())
             del config["agents"]
             cfg.write_text(json.dumps({**config, "installedRoster":True}))
-        if self._testMethodName == "test_installed_agent_appears_while_another_run_streams":
+        if self._testMethodName in ("test_installed_agent_appears_while_another_run_streams",
+                                    "test_initial_open_survives_lost_ack"):
             if not Path("/opt/unitag-dsh/agent_manage/dsh_installation.py").is_file():
                 self.skipTest("requires the pinned DSH Host package converter")
             config = json.loads(cfg.read_text())
@@ -274,11 +279,22 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
         import hashlib, http.client
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
+        from unittest.mock import patch
         from agent_manage.adapters.dsh.platform_host import DshPlatformHost
+        from agent_manage.adapters.dsh.setup_job import job_key
+        from agent_manage.adapters.dsh.v0_2_2_rc1.instance_setup import request
         from agent_manage.core.agent_installations import InstallationStore
         from agent_manage.core.instance_profiles import InstanceProfileStore
         from agent_manage.host_installation_worker import run_installation_batch
         self.setup_run = True
+        key = job_key("one",self.binding,"local-setup",self.agent,self.digest)
+        # This native-runtime unit gate has no Host relay. The DockerManager order gate tests the real wire.
+        async def local_receipt(pool,row):
+            self.assertEqual(row["package_sha256"],self.digest)
+            return await asyncio.to_thread(request,key,{"op":"status"})
+        mock = patch("agent_manage.adapters.dsh.setup_job.status",local_receipt)
+        mock.start()
+        self.addCleanup(mock.stop)
         ws = await self.ws()
         store = InstallationStore(InstanceProfileStore(self.root / "profiles"))
         host = DshPlatformHost({"instanceIdentify":"one","bindingId":self.binding,"entryBindings":[
@@ -328,9 +344,7 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
             if row["phase"] in ("installed","failed"):
                 break
             if row["phase"] == "verifying" and os.environ["DSH_SETUP_EXPECT"] == "verifying":
-                from agent_manage.adapters.dsh.setup_job import status, job_key
-                key = job_key("one", self.binding, "local-setup", self.agent, self.digest)
-                if (await status(key)).get("status") == "complete":
+                if request(key,{"op":"status"}).get("status") == "complete":
                     break
             await asyncio.sleep(.05)
         self.assertEqual(row["phase"],os.environ["DSH_SETUP_EXPECT"],row)
@@ -410,7 +424,21 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
     async def test_installed_agent_appears_while_another_run_streams(self):
         ws = await self.ws()
         [first] = (await self.rpc(ws, "agents.list"))["items"]
-        t = await self.op(ws, "threads.create", agentId=first["agentId"])
+        peer = await self.ws()
+        left, right = await asyncio.gather(self.rpc(ws, "chat.sidebar"),
+                                           self.rpc(peer, "threads.list", agentId=first["agentId"]))
+        [t] = left["items"][0]["items"]
+        self.assertEqual(right["items"], [t])
+        self.assertTrue(t["isMain"])
+        self.assertFalse(t["canDelete"])
+        tid = t["threadId"]
+        detail, history = await asyncio.gather(self.rpc(ws, "threads.get", threadId=tid),
+            self.rpc(peer, "messages.list", threadId=tid, segmentId=t["currentSegmentId"]))
+        self.assertEqual(detail["currentSegmentId"], t["currentSegmentId"])
+        self.assertEqual(history["items"], [])
+        models = await self.rpc(ws, "threads.models.list", threadId=tid)
+        self.assertEqual(models["modelId"], "fixture")
+        self.assertEqual(self.calls, 0)
         await self.rpc(ws, "events.subscribe", threadId=t["threadId"])
         run = await self.op(ws, "runs.create", threadId=t["threadId"],
                             expectedCurrentSegmentId=t["currentSegmentId"], message="stay active")
@@ -420,7 +448,10 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
         rows = (await self.rpc(ws, "chat.sidebar"))["items"]
         [second] = [r for r in rows if r["agentId"] != first["agentId"]]
         self.assertEqual(second["templateIdentify"], "beta")
-        other = await self.op(ws, "threads.create", agentId=second["agentId"])
+        [other] = second["items"]
+        self.assertTrue(other["isMain"])
+        extra = await self.op(ws, "threads.create", agentId=second["agentId"])
+        self.assertFalse(extra["isMain"])
         self.assertNotEqual(other["threadId"], t["threadId"])
         self.assertEqual((await self.rpc(ws, "threads.get", threadId=t["threadId"]))["runActivity"]["activeRunId"], run["runId"])
         self.release.set()
@@ -435,6 +466,29 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
             messages = (await self.rpc(ws, "messages.list", threadId=thread["threadId"],
                                        segmentId=thread["currentSegmentId"]))["items"]
             self.assertEqual(messages[-1]["content"][0]["text"], "hello world")
+
+    async def test_initial_open_survives_lost_ack(self):
+        from unittest.mock import patch
+        from agent_manage.adapters.dsh.v0_2_2_rc1 import adapter
+
+        ws = await self.ws()
+        [group] = (await self.rpc(ws, "chat.sidebar"))["items"]
+        [t] = group["items"]
+        args = {"threadId": t["threadId"]}
+        native = self.service.adapters["one"]
+        with patch.object(adapter, "mark_initial_open", side_effect=OSError("lost ack")):
+            with self.assertRaisesRegex(OSError, "lost ack"):
+                await native.invoke("threads.get", args)
+        await native.client.close()
+        exchange = native.client.exchange
+        async def old_worker(method, params):
+            return await exchange(method, {k: v for k, v in params.items() if k != "initial"})
+        with patch.object(native.client, "exchange", old_worker):
+            detail = await self.rpc(ws, "threads.get", **args)
+        self.assertEqual(detail["currentSegmentId"], t["currentSegmentId"])
+        again = await self.ws()
+        self.assertEqual((await self.rpc(again, "threads.list", agentId=group["agentId"]))["items"], [t])
+        self.assertEqual(self.calls, 0)
 
     async def rpc(self, ws, m, **p):
         key = uuid.uuid4().hex
@@ -765,7 +819,11 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
         beta_hello = await b.receive_json(timeout=15)
         self.assertEqual("hello", beta_hello["type"])
         other = await self.rpc(b, "chat.sidebar", runtimeId="two")
-        self.assertTrue(all(row["totalCount"] == 0 for row in other["items"]))
+        self.assertTrue(all(row["totalCount"] == int(installed) for row in other["items"]))
+        if installed:
+            [initial] = other["items"][0]["items"]
+            self.assertTrue(initial["isMain"])
+            self.assertNotIn(initial["threadId"], {r["threadId"] for r in rows})
         await b.send_json(
             {
                 "type": "request",
@@ -776,7 +834,7 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
         )
         denied = await b.receive_json(timeout=5)
         self.assertEqual(denied["error"]["code"], "NOT_FOUND")
-        tb = await self.op(
+        tb = initial if installed else await self.op(
             b, "threads.create", runtimeId="two", agentId=beta_hello["platformAgentId"]
         )
         rb = await self.op(

@@ -9,6 +9,7 @@ from ....core.runtime import CURRENT_WRITE_GUARD
 from ....core.store import now_ms
 from ...base import InlineAttachments
 from .client import Native
+from .initial_thread import mark_initial_open, register_initial_threads
 from .upload import LocalUploadDelivery
 
 READS = {
@@ -77,10 +78,9 @@ class DshAdapter:
         self.registration, self.context, self.version = registration, context, version
         self.runtime_id, self.store, self.publish = context.runtime_id, store, publish
         self.installed_roster = config.get("installedRoster") is True
-        self.agents = {
-            store.object_id("agent", self.runtime_id, name): (name, data)
-            for name, data in config["agents"].items()
-        }
+        self.agents = self.roster(config["agents"])
+        self.indexed_agents = set()
+        self.initial_open_lock = asyncio.Lock()
         self.live = {}
         model = config["model"]
         self.default = model["id"]
@@ -141,6 +141,31 @@ class DshAdapter:
     def obj(self, kind, ident):
         return self.store.get(ident, kind=kind, runtime=self.runtime_id)
 
+    def roster(self, rows):
+        return {self.store.object_id("agent", self.runtime_id, name): (name, data)
+                for name, data in rows.items()}
+
+    async def open_thread(self, thread_id):
+        row = self.obj("thread", thread_id)
+        if not row["data"].get("pendingInitialOpen"):
+            return row
+        async with self.initial_open_lock:
+            row = self.obj("thread", row["id"])
+            if row["data"].get("pendingInitialOpen"):
+                await self.client.start()
+                args = {**self.args(row, row["data"]["segments"][0]), "initial": True}
+                try:
+                    await self.client.exchange("open", {**args, "create": True})
+                except APIError as exc:
+                    if exc.code not in ("DISPATCH_UNKNOWN", "CONFLICT"):
+                        raise
+                    # Older workers only understand create. A lost ack can leave the
+                    # native session on disk; resume verifies its preset and workspace.
+                    await self.client.exchange("open", args)
+                mark_initial_open(self.store, self.runtime_id, row["id"])
+                row["data"].pop("pendingInitialOpen")
+        return row
+
     def resolve_scope(self, method, p):
         agent = p.get("agentId")
         if "threadId" in p:
@@ -174,7 +199,7 @@ class DshAdapter:
                 if data.get("derivedTitle")
                 else {}
             ),
-            "isMain": False,
+            "isMain": data.get("isMain", False),
             "canDelete": False,
             "currentSegmentId": data["segments"][-1],
             "runActivity": {
@@ -199,11 +224,16 @@ class DshAdapter:
             raise APIError(
                 "UNSUPPORTED", "This native DSH runtime does not implement the method"
             )
-        if self.installed_roster and method in ("agents.list", "chat.sidebar"):
-            rows = await self.client.installed_catalog()
-            self.agents = {self.store.object_id("agent", self.runtime_id, name): (name, data)
-                           for name, data in rows.items()}
+        discovering = self.installed_roster and method in ("agents.list", "chat.sidebar", "threads.list")
+        if discovering:
+            self.agents = self.roster(await self.client.installed_catalog())
         self.resolve_scope(method, p)
+        if discovering:
+            targets = {p["agentId"]} if method == "threads.list" else self.agents.keys()
+            new = targets - self.indexed_agents
+            if new:
+                register_initial_threads(self.store, self.runtime_id, new)
+                self.indexed_agents.update(new)
         if method == "resources.get":
             if "offset" in p:
                 return await self.resource_chunk(
@@ -274,7 +304,7 @@ class DshAdapter:
                     )
                 ]
             }
-        row = self.obj("thread", p["threadId"])
+        row = await self.open_thread(p["threadId"])
         if method == "threads.get":
             await self.client.start()
             pressure = await self.client.exchange(
@@ -500,7 +530,7 @@ class DshAdapter:
 
     async def write(self, method, p):
         if method == "questions.answer":
-            row = self.obj("thread", p["threadId"])
+            row = await self.open_thread(p["threadId"])
             return await self.client.exchange(
                 method,
                 {
@@ -510,7 +540,7 @@ class DshAdapter:
                 },
             )
         if method == "tasks.cancel":
-            return await self.job_request(method, p, self.obj("thread", p["threadId"]))
+            return await self.job_request(method, p, await self.open_thread(p["threadId"]))
         if method == "approvals.resolve":
             if (
                 p["decision"] not in ("allowed-once", "rejected")
@@ -521,7 +551,7 @@ class DshAdapter:
                     "INVALID_ARGUMENT",
                     "Expected a pending approval and one explicit decision",
                 )
-            row = self.obj("thread", p["threadId"])
+            row = await self.open_thread(p["threadId"])
             return {
                 "threadId": row["id"],
                 **await self.client.exchange(
@@ -555,7 +585,7 @@ class DshAdapter:
                 self.runtime_id, run["native"], status="cancel_requested"
             )
         else:
-            row = self.obj("thread", p["threadId"])
+            row = await self.open_thread(p["threadId"])
         data = row["data"]
         if method in ("threads.update", "threads.create") and "title" in p:
             title = p["title"]
@@ -713,6 +743,10 @@ class DshAdapter:
                 if known
                 else {"status": "unknown", "observation": "unknown"}
             )
+            seq = f.get("assistantSeq")
+            if f["status"] == "completed" and type(seq) is int and seq >= 0:
+                changes["resultBoundary"] = {"status": "unverified", "segmentId": s,
+                                             "candidateAssistantMessageId": f"msg:{s}:{seq}"}
             dto = self.store.transition_run(self.runtime_id, r["native"], **changes)
             await self.publish(self.runtime_id, t, {"type": "run.updated", "run": dto})
             await self.publish(self.runtime_id, t, {"type": "sessions.changed"})

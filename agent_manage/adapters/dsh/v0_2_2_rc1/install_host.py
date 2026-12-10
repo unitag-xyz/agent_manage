@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import uuid
@@ -24,7 +25,46 @@ def sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-class HandoffInstallation(DshInstallation):
+class HostInstallation(DshInstallation):
+    """Resolve binary-presence requirements from the image, never from tenant shell snippets."""
+
+    @staticmethod
+    def _convert(source, workspace, agent, digest):
+        file = source / "template.yaml"
+        original = file.read_bytes()
+        text = original.decode("utf-8")
+        manifest = (json.loads(text) if text.lstrip().startswith("{") else
+                    ProvisioningMixin()._parse_template_manifest(text, file))
+        if not isinstance(manifest, dict) or not manifest.get("requiredLibraries"):
+            return DshInstallation._convert(source, workspace, agent, digest)
+        libraries = manifest["requiredLibraries"]
+        if not isinstance(libraries, list) or len(libraries) > 64:
+            reject("DSH_CAPABILITY_UNSUPPORTED")
+        for item in libraries:
+            if (not isinstance(item, dict) or set(item) - {"name", "bin", "required", "installCommand"}
+                    or type(item.get("required", True)) is not bool):
+                reject("DSH_CAPABILITY_UNSUPPORTED")
+            binary = item.get("bin")
+            if not isinstance(binary, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,79}", binary):
+                reject("DSH_CAPABILITY_UNSUPPORTED")
+            if not shutil.which(binary, path="/usr/local/bin:/usr/bin:/bin:/usr/sbin"):
+                if item.get("required", True) or item.get("installCommand"):
+                    reject("DSH_CAPABILITY_UNSUPPORTED")
+        # The image converter operates on an extracted scratch tree. Keep the
+        # original manifest in both the delivered workspace and repair baseline.
+        del manifest["requiredLibraries"]
+        file.write_text(json.dumps(manifest), encoding="utf-8")
+        try:
+            record = DshInstallation._convert(source, workspace, agent, digest)
+        finally:
+            file.write_bytes(original)
+        dest = workspace / "template.yaml"
+        dest.write_bytes(original)
+        record["baseline"]["template.yaml"] = sha(dest)
+        return record
+
+
+class HandoffInstallation(HostInstallation):
     """Stage lifecycle inputs as data; only the bound setup run may execute them."""
 
     @staticmethod
@@ -74,7 +114,7 @@ class HandoffInstallation(DshInstallation):
         with tempfile.TemporaryDirectory(dir=source.parent) as scratch:
             for name in handled:
                 (source / name).replace(Path(scratch) / name)
-            record = DshInstallation._convert(source, workspace, agent, digest)
+            record = HostInstallation._convert(source, workspace, agent, digest)
             for name in handled:
                 dest = workspace / name
                 (Path(scratch) / name).replace(dest)
@@ -138,7 +178,7 @@ def execute(root, mode, agent, template, archive, expected, cmd):
     handoff = os.environ.get("UNITAG_HOST_INSTALL_HANDOFF") == "1"
     if handoff and (not expected or not cmd or mode not in {"create-instance", "add-agent", "reinstall-agent"}):
         reject("DSH_INVALID_HANDOFF")
-    target = (HandoffInstallation if handoff else DshInstallation)(Path(root))
+    target = (HandoffInstallation if handoff else HostInstallation)(Path(root))
     with tempfile.TemporaryDirectory(dir=root) as temp:
         snapshot = Path(temp) / "template.zip"
         with Path(archive).open("rb") as source, snapshot.open("wb") as out:
@@ -180,10 +220,13 @@ def execute(root, mode, agent, template, archive, expected, cmd):
             record["templateIdentify"] = template
             if handoff:
                 rows = record.get("installationHandoff", [])
-                base = target.root / record["workspace"]
-                for name in ("install.md", "install.sh", "start.sh"):
-                    dest = base / name
-                    if dest != dest.resolve() or (sha(dest) if dest.exists() else None) != record["baseline"].get(name):
+                if rows:
+                    sys.path.insert(0, str(Path(__file__).resolve().parent))
+                    from instance_setup import prepare
+                    try:
+                        prepare([os.environ.get("UNITAG_DSH_INSTALL_INSTANCE"), os.environ.get("UNITAG_DSH_INSTALL_GENERATION"),
+                                 cmd, agent, digest], record, rows[0], target.root)
+                    except ValueError:
                         reject("DSH_WORKSPACE_CONFLICT")
                 result["installationHandoff"] = rows
             write_private_json(target.manifest, state)

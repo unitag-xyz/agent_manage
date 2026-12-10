@@ -295,6 +295,16 @@ class InstallationStore:
             row = self._read(db, instance, installation)
             return dict(row) if row is not None else None
 
+    def get_dispatch(self, instance, installation):
+        _validate_id(instance)
+        with self.database._connect() as db:
+            row = db.execute("""
+                SELECT i.instance_id, i.agent_binding, i.package_sha256, d.generation, d.native_agent_id
+                FROM agent_installations i JOIN agent_installation_dispatch d USING(instance_id, installation_id)
+                WHERE i.instance_id=? AND i.installation_id=?
+            """, (instance, installation)).fetchone()
+            return dict(row) if row else None
+
     def confirm_execution(self, instance, installation, *, generation, binding, thread, run, succeeded):
         """Accept executor evidence only for the exact persisted dispatch, never a browser claim."""
         if type(succeeded) is not bool:

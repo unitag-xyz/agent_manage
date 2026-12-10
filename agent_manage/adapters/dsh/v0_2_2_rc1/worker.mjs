@@ -9,7 +9,13 @@ import * as model from "./model.mjs";
 import { questionBroker } from "./questions.mjs";
 import { nativeFileRange } from "./resources.mjs";
 import { registerSetup } from "./setup.mjs";
-import { registerWorkspace, skillIndex } from "./workspace.mjs";
+import { registerWorkspace } from "./workspace.mjs";
+import { installedInstructions, publicOrigin } from "./environment.mjs";
+import { registerProjectTools, trustedHttpProxy } from "./project_tools.mjs";
+import { registerHostTools } from "./host_tools.mjs";
+import { registerShell } from "./project_shell.mjs";
+import { registerSessionTools } from "./session_tools.mjs";
+import { registerImageTool } from "./image_tool.mjs";
 
 const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\n");
 console.log = console.info = (...a) => console.error(...a);
@@ -33,15 +39,13 @@ const sessions = new Map(),
 const fail = (code) => {
   throw Object.assign(Error(code), { code });
 };
-let ctx, shutdown, installedRoster;
+let ctx, shutdown, installedRoster, website, closeShell;
+let installedNames = new Set();
 const presets = new Map();
 async function registerPresets(agents) {
   for (const [name, info] of Object.entries(agents)) {
     const workspace = path.join(root,"agents",name,"workspace");
-    const skills = installedRoster ? skillIndex(workspace) : [];
-    const toolsHint = installedRoster ? "\nUse workspace_read for AGENTS.md and TOOLS.md, then the relevant skills/<name>/SKILL.md. Available Skills: " +
-      skills.join(", ") + ". Create project source beneath projects/ using workspace_write; use workspace_deliver for file delivery. " +
-      "No shell, browser, dependency installation or public preview is currently available. Never claim those checks passed." : "";
+    const toolsHint = installedRoster ? "\n" + installedInstructions(workspace, website) : "";
     if (presets.has(name)) await presets.get(name)();
     presets.set(name, await ctx.agentPresets.register({
       id: "unitag-" + name,
@@ -49,10 +53,13 @@ async function registerPresets(agents) {
                  config: {prefix: (info.instructions || "") + toolsHint}}],
     }));
   }
+  // roster.update contains only additions/changes; removed Agents are rejected by the relay.
+  installedNames = new Set(presets.keys());
 }
 const approvals = new Map();
 const setupJobs = new Map();
 const workspaceRoots = new Map();
+const ordinarySessions = new Map();
 const commandStops = new Map();
 const questions = questionBroker(send, active);
 const jobEpoch = randomUUID();
@@ -121,6 +128,11 @@ async function boot(p) {
       ...disabled.map((id) => ({ id, disabled: true })),
       {
         insert: [
+          ...(p.installedRoster === true ? [
+            {id:"unitag-goals", name:"@deepseek-ai/dsh-goal"},
+            {id:"unitag-goal-tools", name:"@deepseek-ai/dsh-tool-goal"},
+            {id:"unitag-todo", name:"@deepseek-ai/dsh-tool-todo", config:{allowParallelInProgress:false}},
+          ] : []),
           {
             id: "unitag-delivery",
             name: new URL("./deliver.mjs", import.meta.url).href,
@@ -162,8 +174,29 @@ async function boot(p) {
   model.configureModel(p.model);
   registerSetup(ctx, (await load("@deepseek-ai/dsh-tools")).defineTool, setupJobs);
   registerWorkspace(ctx, (await load("@deepseek-ai/dsh-tools")).defineTool, workspaceRoots);
+  if (p.installedRoster === true) {
+    const eligible=id=>!setupJobs.has(id) && workspaceRoots.has(id) &&
+      installedNames.has(path.basename(path.dirname(workspaceRoots.get(id))));
+    const ordinary = {has:eligible,get:id=>eligible(id)?workspaceRoots.get(id):undefined};
+    const {defineTool} = await load("@deepseek-ai/dsh-tools");
+    registerProjectTools(ctx, defineTool, ordinary, trustedHttpProxy(), publicOrigin(p.publicBaseUrl));
+    registerHostTools(ctx, defineTool, ordinary);
+    closeShell=registerShell(ctx, defineTool, ordinary);
+    registerSessionTools(ctx, defineTool, ordinary, row, {list:()=>[...ordinarySessions]
+      .filter(([id])=>eligible(id)&&sessions.has(id))
+      .map(([id,ref])=>({ref,agent:sessions.get(id).handle.agent,name:path.basename(path.dirname(workspaceRoots.get(id)))}))});
+    ctx.tools.register(defineTool({name:"agents_list",description:"List the installed Agent names supplied by this instance's current roster. No user history, credentials, or state-changing action.",
+      parameters:{},output:{schema:{type:"object",properties:{result:{type:"string",required:true}},additionalProperties:false},
+        render:(_a,r)=>[{type:"text",text:r.result}]},
+      execute:(_a,e)=>{
+        if(!ordinary.has(e.agent?.session.id)) throw Error("Unknown Agent");
+        return {result:JSON.stringify({agents:[...installedNames].sort()})};
+      }}),{when:({agent})=>ordinary.has(agent.session.id)});
+    registerImageTool(ctx, defineTool, ordinary, p.imagePolicy, p.key);
+  }
   model.setTurnKey(p.key);
   installedRoster = p.installedRoster === true;
+  website = publicOrigin(p.publicBaseUrl);
   await registerPresets(p.agents);
   questions.attach(ctx);
   ctx.on("approval/request", (req, next) => {
@@ -181,6 +214,8 @@ async function boot(p) {
     };
     if (typeof req.callId === "string")
       view.toolCallId = req.callId.slice(0, 128);
+    if (["exec","sessions_history"].includes(req.toolName) && typeof req.reason === "string")
+      view.reason = req.reason.slice(0, 20000);
     return new Promise((resolve) => {
       const onAbort = () => finish("cancelled");
       const finish = (outcome) => {
@@ -239,23 +274,28 @@ async function open(p) {
   const preset = "unitag-" + p.agent,
     id = p.session;
   if (sessions.has(id)) {
-    if (sessions.get(id).preset !== preset) fail("FORBIDDEN");
-    return sessions.get(id).handle.agent;
+    const cached = sessions.get(id);
+    if (cached.preset !== preset) fail("FORBIDDEN");
+    if (p.initial === true && !(await ctx.sessions.flush(cached.handle.agent.session)))
+      fail("DISPATCH_UNKNOWN");
+    return cached.handle.agent;
   }
+  // A previous initial open may have flushed before the Manager acknowledged it.
+  const create = p.create && (p.initial !== true || !(await ctx.sessionPersistence.stat(id)));
   const cwd = installedRoster ? path.join(root, "agents", p.agent, "workspace") : path.join(root, "workspaces", p.agent);
   if (installedRoster) workspaceRoots.set(id, cwd);
   if (!installedRoster) fs.mkdirSync(cwd, { recursive: true, mode: 0o700 });
   else if (fs.realpathSync(cwd) !== cwd) fail("FORBIDDEN");
   const setup = async (context, agent) => {
     if (
-      !p.create &&
+      !create &&
       (ctx.agentPresets.presetForSession(agent.session) !== preset ||
         agent.session.header.cwd !== cwd)
     )
       fail("FORBIDDEN");
     await ctx.agentPresets.mount(context, preset);
   };
-  const handle = p.create
+  const handle = create
     ? await ctx.agents.create({
         sessionId: id,
         meta: { cwd, agentPreset: preset },
@@ -267,7 +307,7 @@ async function open(p) {
         setup,
         agentOptions: model.agentOptions(),
       });
-  sessions.set(id, { handle, preset });
+  sessions.set(id, { handle, preset, newHere:create });
   if (!(await ctx.sessions.flush(handle.agent.session)))
     fail("DISPATCH_UNKNOWN");
   return handle.agent;
@@ -584,7 +624,14 @@ async function dispatch(method, p) {
     return {};
   }
   active.set(s.id, p.run);
-  if (p.setupJob && /^[0-9a-f]{32}$/.test(p.setupJob)) setupJobs.set(s.id, p.setupJob);
+  if (p.setupJob && /^[0-9a-f]{32}$/.test(p.setupJob)) {
+    setupJobs.set(s.id,p.setupJob);
+    sessions.get(s.id).newHere=false;
+    ordinarySessions.delete(s.id);
+  } else if(installedRoster && sessions.get(s.id)?.newHere && !ordinarySessions.has(s.id)) {
+    // Do not classify older/resumed sessions whose installation history we cannot prove.
+    ordinarySessions.set(s.id,randomUUID());
+  }
   try {
     const content = [{ type: "text", text: p.message }];
     for (const file of p.offered ?? []) {
@@ -703,6 +750,7 @@ async function dispatch(method, p) {
   // Keep the execution owned by the runtime rather than by a browser request.
   void (async () => {
     let status = "unknown";
+    let assistantSeq;
     try {
       await a.whenIdle();
       if (await ctx.sessions.flush(s)) {
@@ -713,6 +761,17 @@ async function dispatch(method, p) {
               { completed: "completed", aborted: "cancelled" }[
                 e.data.reason?.kind
               ] ?? "failed";
+            if (status === "completed" && Number.isSafeInteger(e.data.turn)) {
+              for (let j=i-1;j>=from;j--) {
+                const row=s.eventAt(j);
+                if (row.type==="turn/start" || row.type==="turn/end") break;
+                if (row.type!=="assistant/message" || row.data.turn!==e.data.turn) continue;
+                const blocks=row.data.message?.content;
+                if (Array.isArray(blocks) && !blocks.some(b=>b.type==="tool-call") &&
+                    blocks.some(b=>b.type==="text" && b.text)) assistantSeq=row.seq;
+                break;
+              }
+            }
             break;
           }
         }
@@ -722,7 +781,7 @@ async function dispatch(method, p) {
       setupJobs.delete(s.id);
       inputs.delete(p.run);
       active.delete(s.id);
-      send({ event: "end", run: p.run, status });
+      send({ event: "end", run: p.run, status, assistantSeq });
     }
   })().catch(() => {});
   return {};
@@ -751,6 +810,7 @@ try {
     }
   }
 } finally {
+  closeShell?.();
   for (const item of approvals.values()) item.finish("unavailable");
   questions.withdraw();
   model.setTurnKey(undefined);

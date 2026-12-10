@@ -88,6 +88,13 @@ class DshPlatformHost:
         if self.socket:
             await self.probe_shared_relay()
 
+    def _matches_installation(self, native, platform, installation, metadata, installed_roster):
+        if not self.live_roster:
+            return self.bindings.get(native) == (platform, installation)
+        return (installed_roster is True and isinstance(metadata, dict)
+                and metadata.get("templateIdentify") == native and platform == f"{native}-{self.instance}"
+                and bool(re.fullmatch(r"installation-[1-9][0-9]*", installation or "")))
+
     async def verify_grant(self, grant):
         if not grant.instance_chat:
             raise APIError("FORBIDDEN", "Expected a platform instance grant")
@@ -97,10 +104,8 @@ class DshPlatformHost:
             row = manifest["agents"].get(grant.native_agent_id)
             # VPSManagement authenticates the installation id. The container proves the exact
             # native/template association; names from the client are never used for resolution.
-            if (manifest.get("installedRoster") is not True or not isinstance(row, dict)
-                    or row.get("templateIdentify") != grant.native_agent_id
-                    or grant.agent_identify != f"{grant.native_agent_id}-{self.instance}"
-                    or not re.fullmatch(r"installation-[1-9][0-9]*", grant.installation_id or "")):
+            if not self._matches_installation(grant.native_agent_id, grant.agent_identify, grant.installation_id,
+                                              row, manifest.get("installedRoster")):
                 raise APIError("FORBIDDEN", "Installed DSH entry does not match the platform grant")
             return
         if self.bindings.get(grant.native_agent_id) != (grant.agent_identify, grant.installation_id):
@@ -109,6 +114,22 @@ class DshPlatformHost:
             )
         if self.socket:
             await self.probe_shared_relay()
+
+    async def verify_setup_target(self, dispatch, native, binding):
+        # This is the Host's accepted package job, not a buyer installation ID or a browser ticket.
+        if not dispatch or (dispatch["instance_id"], dispatch["generation"], dispatch["native_agent_id"],
+                            dispatch["agent_binding"]) != (self.instance, self.generation, native, binding):
+            raise APIError("FORBIDDEN", "DSH setup target differs from the recorded Host dispatch")
+        if self.socket:
+            await self.probe_shared_relay()
+        if self.live_roster:
+            manifest = self.target.manifest
+            row = manifest["agents"].get(native)
+            if (manifest.get("installedRoster") is not True or not isinstance(row, dict)
+                    or row.get("templateIdentify") != binding or binding != native):
+                raise APIError("FORBIDDEN", "DSH setup target is not the installed package")
+        elif native not in self.bindings or binding not in (native, *self.bindings[native]):
+            raise APIError("FORBIDDEN", "DSH setup target differs from the Host binding")
 
     def prepare(self, adapter, *, idle):
         if not adapter.supported or any(
@@ -122,6 +143,14 @@ class DshPlatformHost:
         adapter.instance_chat = True
         adapter.http_attachment_uploads = True
         adapter.idle_relay = bool(self.socket and idle)
+
+        def resolve_sidebar_installations(signed):
+            targets = {native: (platform, key) for native, platform, key in signed}
+            return {opaque: target[0] for opaque, (native, meta) in adapter.agents.items()
+                    if (target := targets.get(native))
+                    and self._matches_installation(native, *target, meta, adapter.installed_roster)}
+
+        adapter.resolve_sidebar_installations = resolve_sidebar_installations
 
     @staticmethod
     def pause(adapter):

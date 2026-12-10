@@ -2,6 +2,7 @@
 
 import fcntl
 import json
+import logging
 import os
 import re
 import socket
@@ -11,16 +12,21 @@ import tempfile
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 from ....core.errors import APIError
 from ....file_io import write_private_json
-from ....settings import MODEL_GATEWAY_CONFIGS, normalize_public_base_url
+from ....homepage import initialize_homepage
+from ....skill_installation import SkillInstallerMixin
+from .roster import installed_agents
+from .catalog import discover_policy
+from ....settings import MODEL_GATEWAY_CONFIGS, normalize_image_quality, normalize_public_base_url
 
 ROOT = Path("/var/lib/unitag-dsh")
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}\Z")
 OPS = frozenset(("create_instance", "configure_instance", "activate_instance", "add_agent",
                  "reinstall_agent", "list_agents", "check_server_status", "get_current_model",
-                 "get_supported_models", "add_agents", "refresh_agent"))
+                 "get_supported_models", "add_agents", "refresh_agent", "add_skill"))
 
 
 def identifier(value):
@@ -42,12 +48,26 @@ def rpc(method):
     return reply["result"]
 
 
-class Local:
+class Local(SkillInstallerMixin):
     restart_required = False
 
     def __init__(self, dry_run, root=ROOT):
         self.dry_run, self.root = dry_run, root
         self.policy = root / "chat2.json"
+        self.config_path = self.policy
+        self.runner = SimpleNamespace(dry_run=dry_run, log=logging.getLogger(__name__).debug)
+
+    def _skill_agent_workspace(self, name):
+        if name not in installed_agents(self.root):
+            raise APIError("NOT_FOUND", "Agent is not installed")
+        ws = self.root / "agents" / name / "workspace"
+        if ws != ws.resolve() or not ws.is_dir():
+            raise APIError("FORBIDDEN", "Invalid DSH workspace")
+        return ws
+
+    def add_skill(self, request):
+        with self._locked():
+            return super().add_skill(request)
 
     def default_workspace(self, **_):
         return str(self.root / "agents")
@@ -86,8 +106,11 @@ class Local:
                         "api": "openai-completions"}
         if old and (old.get("key") != key or any(old.get("model", {}).get(k) != v for k, v in model_policy.items())):
             raise APIError("CONFLICT", "Replacing a provisioned DSH model policy needs coordinated runtime reload")
+        if not old and not self.dry_run:
+            model_policy = discover_policy(model_policy, MODEL_GATEWAY_CONFIGS[req.model_env].model_catalog_url(req.ai_shop))
         return {**old, "dependencies": "/opt/dsh", "installedRoster": True, "key": key,
-                "model": old.get("model", model_policy), "publicBaseUrl": site}
+                "model": old.get("model", model_policy), "publicBaseUrl": site,
+                "imageQuality": normalize_image_quality(req.image_quality)}
 
     def configure_instance(self, req):
         if req.template_name or req.agent_zip:
@@ -98,6 +121,7 @@ class Local:
                 raise ValueError("Missing DSH model configuration")
             if not self.dry_run:
                 write_private_json(self.policy, settings)
+                self._ensure_homepage(settings)
         return {"ok": True, "configured": not self.dry_run}
 
     activate_instance = configure_instance
@@ -109,6 +133,7 @@ class Local:
             result = self._install("create-instance", template, template, archive=req.agent_zip)
             if settings and not self.dry_run:
                 write_private_json(self.policy, settings)
+                self._ensure_homepage(settings)
         return result
 
     def _install(self, mode, agent, template, *, archive=None, digest=None, url=None):
@@ -148,7 +173,13 @@ class Local:
             raise APIError(reply["error"], "The DSH installer rejected the package or installation state")
         if agent not in rpc("agent.reload")["agents"]:
             raise APIError("NOT_READY", "Installed DSH agent has not been registered")
+        if mode != "create-instance" and self.policy.is_file():
+            settings = json.loads(self.policy.read_text())
+            self._ensure_homepage(settings)
         return {"ok": True, "agent_name": agent, **reply["result"]}
+
+    def _ensure_homepage(self, settings):
+        initialize_homepage(self.root / "workspace/public", settings.get("publicBaseUrl"), dry_run=False)
 
     def add_agent(self, *, template_name, agent_name=None, workspace_root=None, model=None, base_url=None,
                   template_zip_url=None, template_zip_sha256=None):

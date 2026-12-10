@@ -1,25 +1,29 @@
-import net from "node:net";
+import {spawn} from "node:child_process";
+import {fileURLToPath} from "node:url";
+const helper = fileURLToPath(new URL("./instance_setup.py", import.meta.url));
 
 async function request(key, message) {
   if (!key || !/^[0-9a-f]{32}$/.test(key)) throw Error("No Host installation grant");
   const frame = JSON.stringify(message) + "\n";
   if (Buffer.byteLength(frame) > 65536) throw Error("Setup request is too large");
-  const socket = net.createConnection("/run/unitag-setup/" + key + ".sock");
-  socket.setTimeout(7000, () => socket.destroy(Error("Setup request timed out")));
-  try {
-    socket.write(frame);
-    let output = "";
-    socket.setEncoding("utf8");
-    for await (const part of socket) {
-      output += part;
-      if (Buffer.byteLength(output) > 65536) throw Error("Invalid setup response");
-    }
-    const result = JSON.parse(output);
-    if (result.error) throw Error("Setup request rejected; check the source, attempt and guide");
-    return result;
-  } finally {
-    socket.destroy();
-  }
+  return new Promise((resolve, reject) => {
+    const proc = spawn("/usr/bin/python3", ["-IB", helper, key], {stdio:["pipe","pipe","ignore"], timeout:7000});
+    const chunks = [];
+    let size = 0;
+    proc.stdout.on("data", b => {
+      size += b.length;
+      if (size > 65536) proc.kill(); else chunks.push(b);
+    });
+    proc.on("error", reject);
+    proc.stdin.on("error", reject);
+    proc.on("close", code => {
+      try {
+        if (code !== 0 || size > 65536) throw Error("Setup request rejected; check the source, attempt and guide");
+        resolve(JSON.parse(Buffer.concat(chunks)));
+      } catch (err) { reject(err); }
+    });
+    proc.stdin.end(frame);
+  });
 }
 
 export function registerSetup(ctx, defineTool, jobs) {

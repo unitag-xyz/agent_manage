@@ -10,6 +10,13 @@ are reported unsupported, not silently tried with this event schema.
 
 ## Host provisioning with the existing CLI
 
+On a trusted installed roster, AgentManager indexes one initial thread per agent
+with no existing Chat2 threads. The sidebar and thread list return the same
+`isMain: true` thread and current segment. Catalog reads do not send a message
+or call the model. On first use, the worker opens the native session, resuming
+the same segment if its creation was already flushed. Reconnects do not add
+threads; agents with existing history and explicit `threads.create` are unchanged.
+
 On a DSH Host the signed order command names are unchanged. DockerManager selects
 the engine using the stored runtime template, stages the managed ZIP, and passes its
 digest and operation ID to the read-only shared Manager release. The executable
@@ -58,10 +65,40 @@ Paths are selected from the current session's trusted Agent workspace, not a
 caller-supplied Agent ID. Hidden files, credential names, links and hardlinks
 are refused. Ordinary manually registered runtimes do not gain these tools.
 
-These tools support source generation and file delivery, not dependency
-installation, dynamic execution, a public preview server or browser automation.
-The pinned local Host image has no Chromium. Never claim build, browser,
-screenshot or public deployment success based on a generated HTML file.
+Installed Agents can use `runtime_info` for the instance website from trusted policy and
+for image-provided Node/Playwright/Chromium. A bound Host tenant reports
+`shellScope: "instance-user"` when its installed Agent can run Bash. No separate
+Shell approval is needed: `exec` starts in the real Agent workspace using the instance user and
+network, not a copied directory. A background service can be polled or stopped
+using the same session's `process` tool. See [instance shell contract](dsh-host-parity.md#instance-shell-contract).
+The offline preview tool is separate from executing browser code in Bash. `workspace_edit` checks the old
+hash and a single exact match. `skills_list` discovers packaged, instance-shared
+and platform Skills; use the existing management CLI `add-skill` for Agent or
+instance scope. The two platform documents are read-only and do not overwrite
+template Skills. Agent-scoped memory, native goal/todo, current-session status and
+bounded current-session history are available without giving the model a global session ID.
+
+With a configured Host proxy, `web_fetch` reads public textual HTTP(S) URLs. It is
+not a search engine. `publish_html` publishes an immutable, single-file HTML page
+or widget after one-time approval; a URL alone is not proof of delivery. Check
+`verified` for a matching HTTP content hash. A set-up job does not inherit these
+ordinary-chat tools. Instance profile writes also require approval and the private
+instance socket. With a separately provisioned offline Chromium service on
+`/run/preview/preview.sock`, `browser_preview` returns a private desktop/mobile JPEG.
+No JS, arbitrary URL, cross-instance shell or account credentials are passed to it.
+For a recognized Dola shop, `image_generate` requires one-time approval
+and uses `gpt-image-2` with the configured quality. The shop catalog selects its
+official OpenAI route or the same environment's platform image endpoint. A catalog
+failure is not permission to try another provider; image submissions are not retried.
+Only inline image data is accepted; the client does not follow a provider-supplied URL.
+The offline gate checks routing and approval, not a paid production generation.
+Run `python tests/dsh_browser_container_gate.py` against the two local candidate images.
+
+Template library prerequisites declared by `bin` are checked against executables
+already present in the image. Unknown checks, versions or required missing binaries
+fail before registering the Agent; no package-provided shell command is run.
+Multi-Agent ZIPs, background cron, channel accounts and unrestricted project builds
+are not enabled by these changes.
 Local verification used the original Web Studio 0.1.2 ZIP and a deterministic
 SSE model over actual WSS: Skill read, project HTML write, attachment history.
 It is not paid-model autonomous design acceptance.
@@ -75,22 +112,26 @@ changed lifecycle files, undeclared retries and unsupported OpenClaw facilities
 are not promoted to completed DSH installs. A guide-only ZIP may supply
 `install.md` instead of a script. Refresh is not an implicit setup replay.
 
-The local gate provisions one separate Linux setup sandbox for the verified ZIP
-and one Host installation session. The shared OpenClaw/DSH prompt carries the
+DockerManager stages the verified ZIP and hands one installation to the shared Manager.
+The shared OpenClaw/DSH prompt carries the
 instance, Agent, install ID, optional destination, model policy and repair
 instructions; only the environment/tool directions differ. Only a Host-granted
 run gets the following tools, targeting exactly one job (instance, container
-generation, installation, Agent and ZIP digest). The script runs as a distinct
-unprivileged UID, not the Chat worker. The sandbox must not mount Manager state,
-credentials, Docker sockets or another Agent's files. A restarted runner never
-re-executes an already claimed job. Preserve its Host-owned receipt volume.
+generation, installation, Agent and ZIP digest). The script runs as the ordinary
+instance user (UID/GID 1000) in the installed workspace, on the instance network.
+The workspace is the starting directory, not a new isolation boundary. No Host
+Docker socket, task runner, or task-specific socket is needed. Execution claims
+and receipts persist under the instance state directory; the Host reads progress
+over the existing generation-bound DSH relay. A lost acknowledgement is not authority
+to run a hook again. The public Host installation ledger remains separate.
 Compatibility is defined by the outcome, not identical model instructions:
 the bound Agent follows the package guide, observable progress stays in its
 installation thread, known failures can be repaired there, and only the Host
 can register a verified public URL. A runtime may use different prompts,
 tools, environment variables and internal steps to satisfy this contract.
-There is no interactive shell in ordinary Chat2, nor automatic `start.sh` on
-restart. Inside the scoped setup run:
+Ordinary Host Chat2 can use instance Bash, including stdin pipes for opt-in
+background jobs, but not a PTY. This does not grant shell access to an installation
+session or automatically rerun `start.sh` on restart. Inside the scoped setup run:
 
 - `setup_read {path,offset?}` reads bounded template text (4096 characters per
   page, up to 256 KiB per source); read root `install.md` before editing or
@@ -100,8 +141,8 @@ restart. Inside the scoped setup run:
   `install.sh` with hash `absent` and an empty `before`.
 - `install_bound_template {}` executes the prepared hook, or acknowledges
   completed guide-only work without a site. A running result is not success.
-- `setup_status {}` returns the attempt, known exit code, sanitized diagnostic,
-  private app port and model input availability, not raw logs or keys. After
+- `setup_status {}` returns the attempt, known exit code and sanitized diagnostic,
+  not raw logs or keys. After
   a known script failure the Host dispatches a repair turn in the same thread.
   Fix the cause, then use `install_bound_template {after:<failed attempt>}`
   in the same workspace. Hooks must preserve already completed work. A duplicate
@@ -122,11 +163,11 @@ original Ziwei 0.1.3 ZIP, use `--archive <zip> --ziwei`. The hook runs without
 `--local`: that flag disables the original application's login. The fixture
 uses non-secret application settings and prefetches an offline npm cache.
 
-The Host owns the public prefix. Render the location using
-`scripts/dsh_site.py --public-path <prefix> --job <bound-job-key>` inside the
-existing instance server block; give nginx read-only access to this job's
-socket directory. The job runner receives the same prefix via `--public-path`
-and an unprivileged loopback application port via `--port`. Root-serving
+Enable DockerManager's existing Host installation handoff and shared native relay.
+For website installs the image must include `/var/lib/unitag-dsh/managed-sites/*.conf`
+in its instance nginx server. The installer manages only the assigned prefix, tests
+and reloads nginx, and rolls back its route if verification fails. The hook receives
+the same prefix via `UNITAG_PUBLIC_PATH` and a loopback application port via `PORT`. Root-serving
 applications receive prefix-stripped requests; client assets must still work
 under the public prefix. For the unchanged Ziwei ZIP, a policy pinned to the
 archive and asset hashes rebases known client URLs in the private extracted

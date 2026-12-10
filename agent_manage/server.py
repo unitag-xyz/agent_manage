@@ -368,9 +368,12 @@ def create_app(service, platform_pool=None, platform_release=None, *, platform_o
                                 break
                     if method == "chat.sidebar" and sidebar_installations and response.get("ok"):
                         adapter = service.adapter(frame["params"]["runtimeId"])
-                        targets = {native: platform for native, platform, _ in sidebar_installations}
-                        resolver = getattr(adapter, "resolve_installed_agents", None)
-                        resolved = await service.read_workers(resolver, targets) if resolver is not None else {}
+                        if resolver := getattr(adapter, "resolve_sidebar_installations", None):
+                            resolved = await service.read_workers(resolver, sidebar_installations)
+                        else:
+                            targets = {native: platform for native, platform, _ in sidebar_installations}
+                            resolver = getattr(adapter, "resolve_installed_agents", None)
+                            resolved = await service.read_workers(resolver, targets) if resolver is not None else {}
                         for row in response["result"]["items"]:
                             if platform_identify := resolved.get(row["agentId"]):
                                 row["platformAgentIdentify"] = platform_identify

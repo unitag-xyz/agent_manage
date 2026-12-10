@@ -15,6 +15,62 @@ from agent_manage.core.errors import APIError
 
 
 class DshLocalTests(unittest.TestCase):
+    def test_image_routing_accepts_only_a_known_environment_and_canonical_shop(self):
+        from agent_manage.adapters.dsh.v0_2_2_rc1.client import image_policy
+        select = lambda s: image_policy({"model":{"baseUrl":s}})
+        p=select("https://unitag.dola.fi/aigateway/shop/v1")
+        self.assertEqual(p["default"],"https://unitag.dola.fi/aigateway/v1")
+        self.assertEqual(p["catalog"],"https://unitag.dola.fi/aigateway/api/frontend/aimodels/byProvider/shop")
+        for url in ("https://example.org/aigateway/shop/v1","https://unitag.dola.fi/aigateway/..%2Fother/v1"):
+            self.assertIsNone(select(url))
+
+    def test_installed_skill_targets_manifest_workspace_or_shared_directory(self):
+        from agent_manage.adapters.dsh.v0_2_2_rc1.execution import Local
+        from agent_manage.models import AddSkillRequest
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "sample"
+            source.mkdir()
+            (source / "SKILL.md").write_text("example")
+            ws = root / "agents/demo/workspace"
+            ws.mkdir(parents=True)
+            state = {"schemaVersion":1, "dshVersion":"0.2.2-rc.1","runtimeFamily":"dsh","agents":{
+                "demo":{"agentIdentify":"demo","presetId":"unitag-demo","workspace":"agents/demo/workspace","persona":""}}}
+            (root/"installation.json").write_text(json.dumps(state))
+            (root/"installation.json").chmod(0o600)
+            local = Local(False,root)
+            for target, directory in (({"agent_name":"demo"},ws),({"common":True},root)):
+                request = AddSkillRequest(skill_dir=str(source),**target)
+                self.assertTrue(local.operation("add_skill")(request)["ok"])
+                self.assertEqual((directory/"skills/sample/SKILL.md").read_text(),"example")
+                with self.assertRaises(FileExistsError):
+                    local.add_skill(request)
+            with self.assertRaises(APIError):
+                local.add_skill(AddSkillRequest(agent_name="unknown",skill_dir=str(source)))
+
+    @unittest.skipUnless(Path("/opt/unitag-dsh/agent_manage/dsh_installation.py").exists(), "requires pinned Host installer")
+    def test_preinstalled_libraries_retain_manifest_and_unknown_checks_fail_before_registration(self):
+        from agent_manage.adapters.dsh.v0_2_2_rc1 import execution
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "archive.zip"
+            for binary, extra, good in (("node", {}, True), ("not-installed-fixture", {}, False),
+                                        ("node", {"verifyCommand":"false"}, False)):
+                agent = "demo" if good else "reject"
+                manifest = json.dumps({"id":agent, "requiredLibraries":[{"bin":binary, **extra}]})
+                with zipfile.ZipFile(archive, "w") as z:
+                    z.writestr("template.yaml", manifest)
+                digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                cmd = [sys.executable, "-I", str(Path(execution.__file__).with_name("install_host.py")),
+                       tmp, "create-instance" if good else "add-agent", agent, agent, str(archive), digest, agent]
+                result = json.loads(subprocess.check_output(cmd))
+                if good:
+                    self.assertIn("result",result)
+                    self.assertEqual((root/"agents/demo/workspace/template.yaml").read_text(),manifest)
+                else:
+                    self.assertEqual(result["error"],"DSH_CAPABILITY_UNSUPPORTED")
+                    self.assertFalse((root/"agents/reject").exists())
+
     @unittest.skipUnless(Path("/opt/unitag-dsh/agent_manage/dsh_installation.py").exists(), "requires pinned Host installer")
     def test_managed_hooks_stage_but_do_not_execute_and_replay_same_handoff(self):
         from agent_manage.adapters.dsh.v0_2_2_rc1 import execution
@@ -29,7 +85,8 @@ class DshLocalTests(unittest.TestCase):
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             cmd = [sys.executable, "-I", str(Path(execution.__file__).with_name("install_host.py")),
                    tmp, "create-instance", "demo", "demo", str(archive), digest, "order-1"]
-            env = {**os.environ, "UNITAG_HOST_INSTALL_HANDOFF":"1"}
+            env = {**os.environ, "UNITAG_HOST_INSTALL_HANDOFF":"1", "UNITAG_DSH_INSTALL_INSTANCE":"one",
+                   "UNITAG_DSH_INSTALL_GENERATION":"a"*64}
             run = lambda: json.loads(subprocess.check_output(cmd, env=env))["result"]
             expected = [{"agent_name":"demo","inputs":["install.sh"],"publicPath":"/demo/","state":"awaitingHost"}]
             self.assertEqual(run()["installationHandoff"], expected)
@@ -110,8 +167,18 @@ class DshLocalTests(unittest.TestCase):
             req = CreateInstanceRequest(template_name="", model_key="test-only", model_env="test",
                                         ai_shop="shop", base_url="https://example.invalid/",
                                         workspace_root=cli.default_workspace())
-            self.assertNotIn("test-only", json.dumps(cli.configure_instance(req)))
+            with patch("agent_manage.adapters.dsh.v0_2_2_rc1.execution.discover_policy",
+                       side_effect=lambda primary, url: {**primary, "alternatives":[{"id":"other"}]}) as fetch:
+                self.assertNotIn("test-only", json.dumps(cli.configure_instance(req)))
+            self.assertEqual(fetch.call_args.args[1], "https://unitag.dola.fi/aigateway/api/frontend/aimodels/byProvider/shop")
+            self.assertEqual(cli.get_supported_models()["supported_model_refs"], ["flash","other"])
             policy = json.loads(cli.policy.read_text())
+            index = root / "workspace/public/index.html"
+            self.assertIn("https://example.invalid/",index.read_text())
+            index.write_text("existing portfolio")
+            with patch("agent_manage.adapters.dsh.v0_2_2_rc1.execution.discover_policy",side_effect=AssertionError("retry must not reconfigure")):
+                cli.configure_instance(req)
+            self.assertEqual(index.read_text(),"existing portfolio")
             self.assertEqual(policy["model"]["baseUrl"], "https://unitag.dola.fi/aigateway/shop/v1")
             self.assertEqual(cli.policy.stat().st_mode & 0o077, 0)
             self.assertEqual(cli.get_current_model()["current_model"], "flash")
