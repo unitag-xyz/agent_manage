@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 1.0.032 - 2026-12-11
+
+- DSH Chat2 now uses each configured model's catalog context window, including for
+  existing shop installations on worker restart. Long replies no longer fail merely
+  because the worker assumed 32,768 tokens for a larger model.
+
 ## 1.0.031 - 2026-12-10
 
 - Script-bearing DSH Host orders can run the hook as the ordinary user of the purchased

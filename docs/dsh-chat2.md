@@ -17,6 +17,13 @@ or call the model. On first use, the worker opens the native session, resuming
 the same segment if its creation was already flushed. Reconnects do not add
 threads; agents with existing history and explicit `threads.create` are unchanged.
 
+Each configured chat model uses its own `contextWindow` from the trusted shop catalog.
+Gateway-wide catalog rows can supply a matching model's limit but cannot add selectable
+models or redirect credentials. If the limit is missing, invalid or ambiguous, the native
+worker uses 32,768 tokens for that model only. On worker startup, an installed legacy
+profile without limits can resolve them without replacing the profile or chat history.
+The context window is separate from the per-call output budget.
+
 On a DSH Host the signed order command names are unchanged. DockerManager selects
 the engine using the stored runtime template, stages the managed ZIP, and passes its
 digest and operation ID to the read-only shared Manager release. The executable

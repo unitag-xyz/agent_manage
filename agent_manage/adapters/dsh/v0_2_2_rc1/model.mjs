@@ -86,19 +86,16 @@ export function validateModel(value) {
   )
     throw Error("Invalid model policy");
   const maxTokens = value.maxTokens ?? 512;
-  const contextWindow = value.contextWindow ?? 32768;
   if (
     !Number.isInteger(maxTokens) ||
     maxTokens < 1 ||
-    maxTokens > 2048 ||
-    !Number.isInteger(contextWindow) ||
-    contextWindow < 1024 ||
-    contextWindow > 1000000
+    maxTokens > 2048
   )
     throw Error("Invalid model budgets");
   const options = [
     {
       id: value.id,
+      contextWindow: value.contextWindow,
       reasoningEfforts: value.reasoningEfforts,
       vision: value.vision,
     },
@@ -110,6 +107,9 @@ export function validateModel(value) {
   )
     throw Error("Invalid model catalog");
   const catalog = options.map((o) => {
+    const contextWindow = o.contextWindow ?? 32768;
+    if (!Number.isSafeInteger(contextWindow) || contextWindow < 1024 || contextWindow > 0x7fffffff)
+      throw Error("Invalid model context window");
     if (typeof o.id !== "string" || !o.id.trim() || o.id.length > 200)
       throw Error("Invalid model id");
     const efforts = o.reasoningEfforts ?? false;
@@ -138,7 +138,7 @@ export function validateModel(value) {
     api: value.api,
     id: value.id,
     maxTokens,
-    contextWindow,
+    contextWindow: catalog[0].contextWindow,
     catalog,
   };
 }

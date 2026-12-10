@@ -12,6 +12,37 @@ from agent_manage.adapters.dsh.v0_2_2_rc1.catalog import catalog_policy, discove
 
 
 class CatalogPolicyTest(unittest.TestCase):
+    def test_shop_directory_supplies_only_windows_for_configured_models(self):
+        for origin, provider_origin in (("https://unitag.dola.fi", "https://unitag.dola.fi"),
+                                        ("https://api.dola.io", "https://api.unitag.xyz")):
+            url = origin + "/aigateway/api/frontend/aimodels/byProvider/shop"
+            primary = dict(id="flash", api="openai-completions", baseUrl=origin + "/aigateway/shop/v1")
+            rows = [{"id":"flash", "contextWindow":1000000, "maxTokens":128000},
+                    {"id":"other", "contextWindow":1050000}, {"id":"not-permitted","contextWindow":4096}]
+            provider = dict(api=primary["api"], baseUrl=provider_origin + "/aigateway/v1", models=rows)
+            payload = {"content":{"models":{"providers":{"deepseek":provider}}}}
+            def lookup(p, **kwargs):
+                with patch(discover_policy.__module__ + ".urlopen", return_value=io.BytesIO(json.dumps(payload).encode())):
+                    return discover_policy(p, url, **kwargs)
+            self.assertEqual(lookup(primary), {**primary,"contextWindow":1000000})
+            legacy = {**primary, "maxTokens":256, "alternatives":[{"id":"other","vision":True},{"id":"manual","contextWindow":8192}]}
+            self.assertEqual(lookup(legacy, windows_only=True), {**legacy,"contextWindow":1000000,"alternatives":[
+                {"id":"other","vision":True,"contextWindow":1050000},{"id":"manual","contextWindow":8192}]})
+            self.assertNotIn("contextWindow",legacy)
+            provider["baseUrl"] = "https://elsewhere.invalid/aigateway/v1"
+            self.assertEqual(lookup(primary),primary)
+
+    def test_windows_are_validated_per_model_with_conflicts_left_unknown(self):
+        primary = dict(id="flash", api="openai-completions", baseUrl="https://example.org/v1")
+        rows = [{"id":"flash","contextWindow":1000000},{"id":"alt","contextWindow":400000},
+                {"id":"bad","contextWindow":True},{"id":"negative","contextWindow":-1},
+                {"id":"amb","contextWindow":1000000},{"id":"amb","contextWindow":400000}]
+        result = catalog_policy(primary, {"content":{"models":{"providers":{"p":{**primary,"models":rows}}}}})
+        self.assertEqual(result["contextWindow"],1000000)
+        alts = {m["id"]:m.get("contextWindow") for m in result["alternatives"]}
+        self.assertEqual(alts.get("alt"),400000)
+        self.assertTrue(all(alts.get(k) is None for k in ("bad","negative","amb")))
+
     def test_only_same_route_chat_models_become_available(self):
         base = "https://gateway.example/shop/v1"
         primary = {"id": "flash", "baseUrl": base, "api": "openai-completions"}
@@ -55,6 +86,24 @@ class CatalogPolicyTest(unittest.TestCase):
         for error in (TimeoutError(), IncompleteRead(b"abc")):
             with patch(discover_policy.__module__+".urlopen",side_effect=error):
                 self.assertEqual(discover_policy(primary,url), primary)
+
+
+class LegacyBootWindowTest(unittest.IsolatedAsyncioTestCase):
+    async def test_boot_enriches_only_installed_shop_profiles_with_missing_windows(self):
+        from agent_manage.adapters.dsh.v0_2_2_rc1.client import boot_model, image_policy
+
+        p = dict(id="flash", api="openai-completions", baseUrl="https://unitag.dola.fi/aigateway/shop/v1")
+        cfg = {"installedRoster":True,"model":p,"key":"not-for-catalog"}
+        expected = {**p, "contextWindow":1000000}
+        with patch(boot_model.__module__ + ".discover_policy", return_value=expected) as discover:
+            route = image_policy(cfg)
+            self.assertEqual(await boot_model(cfg, route), expected)
+            discover.assert_called_once_with(p, route["catalog"], windows_only=True)
+            self.assertIs(await boot_model(cfg, None), p)
+            self.assertIs(await boot_model({**cfg,"installedRoster":False}, route), p)
+            self.assertIs(await boot_model({**cfg,"model":expected}, route), expected)
+            self.assertEqual(discover.call_count, 1)
+        self.assertNotIn("contextWindow", cfg["model"])
 
 
 class SidebarInstallationTest(unittest.TestCase):

@@ -7,26 +7,26 @@ import re
 from pathlib import Path
 
 from ....core.errors import APIError
-from ....settings import MODEL_GATEWAY_CONFIGS
-from urllib.parse import quote, unquote
+from .catalog import discover_policy, shop_gateway
 
 
 def image_policy(config):
     selected = config.get("model", {}).get("baseUrl")
-    if not isinstance(selected, str):
-        return None
-    for gateway in MODEL_GATEWAY_CONFIGS.values():
-        match = re.fullmatch(re.escape(gateway.origin) + r"/aigateway/([^/]+)/v1", selected)
-        if not match:
-            continue
-        shop = unquote(match[1])
-        if not shop or shop in (".", "..") or not all(c >= " " and c not in "/\\\x7f" for c in shop):
-            return None
-        if quote(shop, safe="") != match[1]:
-            return None
+    if bound := shop_gateway(selected):
+        gateway, shop = bound
         return {"catalog":gateway.model_catalog_url(shop), "shop":selected, "default":gateway.base_url,
                 "quality":config.get("imageQuality", "low")}
     return None
+
+
+async def boot_model(config, route):
+    model = config["model"]
+    if (config.get("installedRoster") is True and route and
+            any("contextWindow" not in m for m in [model, *model.get("alternatives", [])])):
+        # Older installations persisted IDs but not limits. Do not rewrite the profile
+        # or change its model roster; resolve missing metadata once per worker start.
+        return await asyncio.to_thread(discover_policy, model, route["catalog"], windows_only=True)
+    return model
 
 
 class Native:
@@ -95,10 +95,12 @@ class Native:
                 raise
             self.reader = asyncio.create_task(self.read())
             try:
+                route = image_policy(self.config)
                 await self.exchange(
-                    "boot", {**{k: self.config[k] for k in ("agents", "model", "key")},
+                    "boot", {"agents": self.config["agents"], "model": await boot_model(self.config, route),
+                             "key": self.config["key"],
                              "installedRoster": self.config.get("installedRoster") is True,
-                             "publicBaseUrl": self.config.get("publicBaseUrl"), "imagePolicy":image_policy(self.config)}
+                             "publicBaseUrl": self.config.get("publicBaseUrl"), "imagePolicy":route}
                 )
             except BaseException:
                 await self.close()

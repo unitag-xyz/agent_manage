@@ -41,10 +41,11 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
                     "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
                 }
                 if finish:
+                    prompt_tokens = getattr(self, "reported_input", 11)
                     payload["usage"] = {
-                        "prompt_tokens": 11,
+                        "prompt_tokens": prompt_tokens,
                         "completion_tokens": 2,
-                        "total_tokens": 13,
+                        "total_tokens": prompt_tokens + 2,
                     }
                 await resp.write(("data: " + json.dumps(payload) + "\n\n").encode())
 
@@ -180,10 +181,12 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
                         "api": "openai-completions",
                         "id": "fixture",
                         "vision": True,
+                        "contextWindow": 1000000,
                         "baseUrl": str(self.provider.make_url("/v1")),
                         "alternatives": [
                             {
                                 "id": "fixture-2",
+                                "contextWindow": 400000,
                                 "reasoningEfforts": {"low": "low", "high": "high"},
                             }
                         ],
@@ -1130,6 +1133,28 @@ export function apply(ctx) {
             [], (await self.rpc(watcher, "approvals.list", threadId=tid))["items"]
         )
         self.release.set()
+
+    async def test_long_turn_commits_an_answer_with_the_threads_selected_window(self):
+        self.reported_input = 36388
+        self.release.set()
+        ws = await self.ws()
+        aid = (await self.rpc(ws, "agents.list"))["items"][0]["agentId"]
+        thread = await self.op(ws, "threads.create", agentId=aid)
+        tid, seg = thread["threadId"], thread["currentSegmentId"]
+        for index, (selected, expected) in enumerate(((None, 1000000), ("fixture-2", 400000), (None, 1000000))):
+            if index:
+                await self.op(ws, "threads.models.update", threadId=tid, modelId=selected)
+            run = await self.op(ws, "runs.create", threadId=tid, expectedCurrentSegmentId=seg, message="check window")
+            for _ in range(100):
+                result = await self.rpc(ws, "runs.get", runId=run["runId"])
+                if result["status"] in ("completed", "failed"):
+                    break
+                await asyncio.sleep(.03)
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(self.last_request["model"], selected or "fixture")
+            self.assertEqual((await self.rpc(ws, "threads.get", threadId=tid))["contextTokens"], expected)
+            last = (await self.rpc(ws, "messages.list", threadId=tid, segmentId=seg))["items"][-1]
+            self.assertEqual((last["role"], last["content"][0]["text"]), ("assistant", "hello world"))
 
     async def test_compact_is_native_and_history_is_durable(self):
         ws = await self.ws()
