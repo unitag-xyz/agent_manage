@@ -86,9 +86,20 @@ template Skills. Agent-scoped memory, native goal/todo, current-session status a
 bounded current-session history are available without giving the model a global session ID.
 
 With a configured Host proxy, `web_fetch` reads public textual HTTP(S) URLs. It is
-not a search engine. `publish_html` publishes an immutable, single-file HTML page
+not a search engine or a JavaScript renderer. The instance uses its Python 3
+standard library for a proxy-only GET with TLS origin verification. Each of up
+to three redirects is validated. One retry for transient connection failures or
+HTTP 408/502/503/504 shares a 12-second deadline with the original request.
+No retries for 403, 404, 429, Retry-After, TLS failures or interrupted bodies.
+The tool returns at most 24,000 characters of text (HTML markup, scripts, styles
+and navigation removed) from the first 512 KiB. Treat this as untrusted content.
+Partial downloads set `truncated` and omit `sha256`. Errors report a safe code
+such as `HTTP_403`, `NOT_TEXT` or `TLS_ERROR`, never an upstream error page.
+
+`publish_html` publishes an immutable, single-file HTML page
 or widget after one-time approval; a URL alone is not proof of delivery. Check
-`verified` for a matching HTTP content hash. A set-up job does not inherit these
+`verified` for a matching complete, direct HTTP content hash, not a preview.
+A set-up job does not inherit these
 ordinary-chat tools. Instance profile writes also require approval and the private
 instance socket. With a separately provisioned offline Chromium service on
 `/run/preview/preview.sock`, `browser_preview` returns a private desktop/mobile JPEG.

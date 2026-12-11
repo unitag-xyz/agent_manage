@@ -143,7 +143,12 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
                 await chunk({}, "tool_calls")
                 await resp.write(b"data: [DONE]\n\n")
                 return resp
-            await chunk({"role": "assistant", "content": "hello"})
+            if getattr(self, "burst", False):
+                await chunk({"role": "assistant", "reasoning_content": "plan"})
+                for _ in range(1500):
+                    await chunk({"content": "x"})
+            else:
+                await chunk({"role": "assistant", "content": "hello"})
             await self.release.wait()
             try:
                 await chunk({"content": " world"})
@@ -252,6 +257,7 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
                 ],
             },
         )
+        self.platform_pool = pool
         runner = web.AppRunner(create_app(self.service, pool))
         await runner.setup()
         self.addAsyncCleanup(runner.cleanup)
@@ -524,6 +530,55 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(value["status"], ("accepted", "queued", "running"), value)
             await asyncio.sleep(0.02)
         self.fail("operation did not complete")
+
+    async def test_burst_snapshots_reach_subscriber_before_and_at_end(self):
+        self.burst = True
+        a, b = await self.ws(), await self.ws()
+        agent = (await self.rpc(a, "agents.list"))["items"][0]["agentId"]
+        t = await self.op(a, "threads.create", agentId=agent)
+        await self.rpc(b, "events.subscribe", threadId=t["threadId"])
+        run = await self.op(a, "runs.create", threadId=t["threadId"],
+                            expectedCurrentSegmentId=t["currentSegmentId"], message="burst")
+        lengths = []
+        while True:
+            event = await b.receive_json(timeout=8)
+            self.assertNotEqual(event["type"], "resync_required")
+            if event["type"] == "run.updated" and event["run"]["status"] == "completed":
+                break
+            if event["type"] != "message.snapshot":
+                continue
+            self.assertEqual(event["runId"], run["runId"])
+            blocks = event["message"]["content"]
+            body = "".join(q["text"] for q in blocks if q["type"] == "text")
+            lengths.append(len(body))
+            if len(body) == 1500:
+                self.release.set()
+        self.assertTrue(self.release.is_set())
+        self.assertEqual(body, "x" * 1500 + " world")
+        self.assertEqual(lengths, sorted(set(lengths)))
+        self.assertLess(len(lengths), 100)
+
+    async def test_queue_overflow_notifies_runtime_and_allows_resubscribe(self):
+        ws = await self.platform_ws()
+        agent = (await ws.receive_json(timeout=12))["platformAgentId"]
+        t = await self.op(ws, "threads.create", agentId=agent)
+        tid = t["threadId"]
+        await self.rpc(ws, "events.subscribe", threadId=tid)
+        await self.rpc(ws, "sessions.subscribe")
+        service, = self.platform_pool.services.values()
+        # publish() is synchronous up to the next event-loop turn, so the pump
+        # cannot consume the burst until it has exceeded the queue limit.
+        for size, count in [(1, 65), (600000, 2)]:
+            for _ in range(count):
+                await service.publish("one", tid, {"type": "message.snapshot", "message": "x" * size})
+            notice = await ws.receive_json(timeout=3)
+            self.assertEqual((notice["type"], notice["reason"], notice.get("runtimeId")),
+                             ("resync_required", "slow_consumer", "one"))
+            self.assertIsNone(notice.get("threadId"))
+            await self.rpc(ws, "sessions.subscribe")
+            await self.rpc(ws, "events.subscribe", threadId=tid)
+            await service.publish("one", tid, {"type": "message.snapshot", "message": "after"})
+            self.assertEqual((await ws.receive_json(timeout=3))["message"], "after")
 
     async def test_stream_reconnect_replay_cancel_and_archive(self):
         a, b = await self.ws(), await self.ws()
@@ -1199,6 +1254,8 @@ export function apply(ctx) {
         aid = (await self.rpc(ws, "agents.list"))["items"][0]["agentId"]
         t = await self.op(ws, "threads.create", agentId=aid)
         tid, s = t["threadId"], t["currentSegmentId"]
+        watcher = await self.ws()
+        await self.rpc(watcher, "events.subscribe", threadId=tid)
         r = await self.op(
             ws,
             "runs.create",
@@ -1214,6 +1271,16 @@ export function apply(ctx) {
                 }
             ],
         )
+        for revision, expected in enumerate(("running", "completed"), 1):
+            while (frame := await watcher.receive_json(timeout=5))["type"] != "run.activity":
+                pass
+            self.assertEqual((frame["mode"], frame["revision"], frame["baseRevision"]),
+                             ("snapshot", revision, revision - 1))
+            self.assertEqual(frame["runId"], r["runId"])
+            block = frame["block"]
+            self.assertEqual((block["toolCallId"], block["blockId"], block["name"], block["status"]),
+                             ("call_test", "call_test", "deliver_text_file", expected))
+            self.assertNotIn("result-marker", json.dumps(frame))
         for _ in range(120):
             status = (await self.rpc(ws, "runs.get", runId=r["runId"]))["status"]
             if status != "running":

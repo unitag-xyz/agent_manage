@@ -221,6 +221,9 @@ WSS 事件通用字段：`runtimeId,threadId,epoch,sequence,authContext`。
 Gateway 的累计 message 和只有 deltaText 的流都适配；tool/thinking 保留短工具信息和可显示思考。
 当前不支持 afterSequence 重放；订阅结果明确 replay=false/resyncRequired=true。
 首次订阅、换授权、原生断线、缓冲溢出都需要快照同步。
+
+DSH 在首个非空片段到达时推送完整的 `message.snapshot`，之后按约 50 ms 合并同一 Run 的思考和正文，结束前补齐尚未发送的内容。快照是替换而非追加，版本可以跳号。工具进度用 `run.activity` 的 `mode: "snapshot"`、`block.type: "tool_call"` 和相同的 `toolCallId` 关联开始与结果，不包含原始参数和输出。
+当连接队列溢出时，服务端清除该连接的所有订阅，并为每个受影响的 Runtime 发送一条带 `runtimeId` 的 `resync_required`（`reason: "slow_consumer"`，不限定线程）。客户端在同一条有效连接上重订阅侧栏和会话，并重新读取运行状态及历史，不重发消息。
 原生 message ID 缺失时只给临时 live ID，并标注 correlation=unresolved，不声称已与落盘 ID 对齐。
 直播媒体尚未取得受保护的归档引用时返回 MEDIA_PENDING_HISTORY notice，保留其他正文；不能把原生路径当作下载授权。
 首阶段不混合新旧实时流和当前段历史；没有经验证的 ID 对账或整轮替换边界前，保留待同步状态，不按正文猜去重。

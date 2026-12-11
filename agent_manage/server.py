@@ -303,10 +303,18 @@ def create_app(service, platform_pool=None, platform_release=None, *, platform_o
                 return
             size = len(canonical(event).encode())
             if queue.full() or queued_bytes + size > 1024 * 1024:
+                # The queue is per socket, not per thread. Every runtime that
+                # loses subscriptions needs its own routable recovery signal.
+                runtimes = {runtime for runtime, _ in subscriptions}
                 clear_queue()
                 clear_subscriptions()
-                event = {"type": "resync_required", "reason": "slow_consumer", "epoch": service.epoch}
-                size = len(canonical(event).encode())
+                for runtime in sorted(runtimes):
+                    notice = {"type": "resync_required", "reason": "slow_consumer",
+                              "runtimeId": runtime, "threadId": None, "epoch": service.epoch}
+                    size = len(canonical(notice).encode())
+                    queue.put_nowait((generation, notice, size))
+                    queued_bytes += size
+                return
             queue.put_nowait((generation, event, size))
             queued_bytes += size
 

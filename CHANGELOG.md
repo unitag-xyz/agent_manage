@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.0.033 - 2026-12-11
+
+- WSS queue overflow now identifies each affected runtime so Chat2 can restore
+  subscriptions. DSH tool progress uses the same versioned blocks as OpenClaw.
+- DSH web_fetch extracts readable HTML, returns bounded previews of large pages,
+  reports specific failures, and retries temporary errors at most once. Website
+  verification still requires a complete response and an exact digest.
+- DSH Chat2 coalesces tiny native text/reasoning fragments into paced live snapshots
+  and flushes the last complete snapshot before run completion, reducing WSS
+  subscription pressure without hiding in-progress output.
+- DSH historical message usage now reports a zero cache-write count only when
+  native total tokens prove it; unknown counters remain unknown.
+
 ## 1.0.032 - 2026-12-11
 
 - DSH Chat2 now uses each configured model's catalog context window, including for

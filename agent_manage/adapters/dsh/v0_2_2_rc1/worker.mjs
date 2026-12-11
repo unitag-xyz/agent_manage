@@ -16,6 +16,7 @@ import { registerHostTools } from "./host_tools.mjs";
 import { registerShell } from "./project_shell.mjs";
 import { registerSessionTools } from "./session_tools.mjs";
 import { registerImageTool } from "./image_tool.mjs";
+import { recordedUsage } from "./usage.mjs";
 
 const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\n");
 console.log = console.info = (...a) => console.error(...a);
@@ -266,6 +267,7 @@ async function boot(p) {
         name: e.data.name,
         callId: e.data.callId ?? e.data.message?.toolCallId,
         phase: e.type,
+        isError: e.data.message?.isError,
       });
   });
   return {};
@@ -384,17 +386,7 @@ function row(e, omit) {
           ? [{ type: "reasoning", text: b.text }]
           : [],
   );
-  const u = e.data.usage;
-  const usage = u
-    ? Object.fromEntries(
-        Object.entries({
-          input: u.inputTokens,
-          output: u.outputTokens,
-          cacheRead: u.cacheReadTokens,
-          cacheWrite: u.cacheWriteTokens,
-        }).filter(([, v]) => Number.isFinite(v)),
-      )
-    : null;
+  const usage = recordedUsage(e.data.usage);
   const source = m.source;
   return {
     seq: e.seq,

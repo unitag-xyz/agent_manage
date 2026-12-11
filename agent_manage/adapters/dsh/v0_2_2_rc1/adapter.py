@@ -71,6 +71,7 @@ class DshAdapter:
     host_isolation = None
 
     http_attachment_uploads = False
+    live_snapshot_interval = 0.05
 
     def __init__(
         self, registration, context, version, config, store, publish, *, relay=None
@@ -659,7 +660,10 @@ class DshAdapter:
                 "resultSync": "pending",
             }
             self.store.object("run", self.runtime_id, native, run)
-            self.live[rid] = {**run, "native": native, "text": "", "reasoning": ""}
+            self.live[rid] = {
+                **run, "native": native, "text": "", "reasoning": "",
+                "snapshotRevision": 0, "snapshotAt": None, "snapshotTask": None,
+            }
             try:
                 await self.publish(
                     self.runtime_id, row["id"], {"type": "run.updated", "run": run}
@@ -693,7 +697,8 @@ class DshAdapter:
                     "NOT_FOUND",
                 }
                 if rejected:
-                    self.live.pop(rid, None)
+                    if live := self.live.pop(rid, None):
+                        self.cancel_snapshot(live)
                 dto = self.store.transition_run(
                     self.runtime_id,
                     native,
@@ -720,6 +725,46 @@ class DshAdapter:
             else self.detail(row)
         )
 
+    @staticmethod
+    def cancel_snapshot(r):
+        if task := r.get("snapshotTask"):
+            task.cancel()
+            r["snapshotTask"] = None
+
+    async def publish_live_snapshot(self, r):
+        t, s, rid = r["threadId"], r["segmentId"], r["runId"]
+        revision = len(r["text"]) + len(r["reasoning"])
+        if revision == r["snapshotRevision"] or r.get("overflow"):
+            return
+        dto = self.dto(
+            t,
+            s,
+            {
+                "seq": "live-" + rid,
+                "role": "assistant",
+                "timestamp": r["createdAt"],
+                "statistics": None,
+                "content": [
+                    {"type": k, "text": r[k]} for k in ("reasoning", "text") if r[k]
+                ],
+            },
+        )
+        dto.update(generationState="streaming", revision=str(revision))
+        await self.publish(
+            self.runtime_id, t, {"type": "message.snapshot", "runId": rid, "message": dto}
+        )
+        r["snapshotRevision"] = revision
+        r["snapshotAt"] = asyncio.get_running_loop().time()
+
+    async def delayed_live_snapshot(self, r, delay):
+        try:
+            await asyncio.sleep(delay)
+            if self.live.get(r["runId"]) is r:
+                await self.publish_live_snapshot(r)
+        finally:
+            if r.get("snapshotTask") is asyncio.current_task():
+                r["snapshotTask"] = None
+
     async def event(self, f):
         rid = f.get("run")
         if not (r := self.live.get(rid)):
@@ -732,6 +777,8 @@ class DshAdapter:
             await self.publish(self.runtime_id, t, {"type": "run.updated", "run": dto})
         elif f["event"] == "end":
             self.live.pop(rid)
+            self.cancel_snapshot(r)
+            await self.publish_live_snapshot(r)
             known = f["status"] in ("completed", "failed", "cancelled")
             changes = (
                 {
@@ -759,34 +806,22 @@ class DshAdapter:
             r[kind] += f["delta"]
             if len(r["text"]) + len(r["reasoning"]) > 65536:
                 r.update(overflow=True, text="", reasoning="")
+                self.cancel_snapshot(r)
                 await self.publish(
                     self.runtime_id,
                     t,
                     {"type": "resync_required", "reason": "live_message_budget"},
                 )
                 return
-            dto = self.dto(
-                t,
-                s,
-                {
-                    "seq": "live-" + rid,
-                    "role": "assistant",
-                    "timestamp": r["createdAt"],
-                    "statistics": None,
-                    "content": [
-                        {"type": k, "text": r[k]} for k in ("reasoning", "text") if r[k]
-                    ],
-                },
-            )
-            dto.update(
-                generationState="streaming",
-                revision=str(len(r["text"]) + len(r["reasoning"])),
-            )
-            await self.publish(
-                self.runtime_id,
-                t,
-                {"type": "message.snapshot", "runId": rid, "message": dto},
-            )
+            # One trailing snapshot per run, never postpone it with each token.
+            if r["snapshotTask"] is not None:
+                return
+            last = r["snapshotAt"]
+            wait = 0 if last is None else last + self.live_snapshot_interval - asyncio.get_running_loop().time()
+            if wait <= 0:
+                await self.publish_live_snapshot(r)
+            else:
+                r["snapshotTask"] = asyncio.create_task(self.delayed_live_snapshot(r, wait))
         elif f["event"] == "question":
             await self.publish(
                 self.runtime_id,
@@ -800,23 +835,43 @@ class DshAdapter:
                 {"type": "approval.updated", "runId": rid, "approval": f["approval"]},
             )
         elif f["event"] == "tool":
+            call_id, phase = f.get("callId"), f.get("phase")
+            if not isinstance(call_id, str) or not 1 <= len(call_id) <= 256 or phase not in ("tool/call", "tool/result"):
+                return
+            # Native results carry only the call ID. Keep names local to this run.
+            tools = r.setdefault("tools", {})
+            if phase == "tool/call":
+                name = f.get("name")
+                if not isinstance(name, str) or not name:
+                    name = "tool"
+                if len(tools) >= 256:
+                    tools.pop(next(iter(tools)))
+                tools[call_id] = name[:128]
+                status, revision = "running", 1
+                name = tools[call_id]
+            else:
+                name = tools.pop(call_id, "tool")
+                failed = f.get("isError")
+                status = "failed" if failed is True else "completed" if failed is False else "unknown"
+                revision = 2
             await self.publish(
                 self.runtime_id,
                 t,
                 {
                     "type": "run.activity",
                     "runId": rid,
-                    "activity": {
-                        "kind": "tool",
-                        "name": f.get("name"),
-                        "toolCallId": f.get("callId"),
-                        "phase": f.get("phase"),
-                    },
+                    "mode": "snapshot",
+                    "revision": revision,
+                    "baseRevision": revision - 1,
+                    "block": {"type": "tool_call", "blockId": call_id, "toolCallId": call_id,
+                              "name": name, "status": status},
+                    "activity": {"kind": "tool", "name": name, "toolCallId": call_id, "phase": phase},
                 },
             )
 
     def lost(self):
         for r in self.live.values():
+            self.cancel_snapshot(r)
             self.store.transition_run(
                 self.runtime_id, r["native"], status="unknown", observation="unknown"
             )
@@ -857,4 +912,6 @@ class DshAdapter:
                 await self.client.close()
 
     async def close(self):
+        for r in self.live.values():
+            self.cancel_snapshot(r)
         await self.client.close()
