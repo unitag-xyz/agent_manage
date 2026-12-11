@@ -115,6 +115,16 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
                 await chunk({}, "tool_calls")
                 await resp.write(b"data: [DONE]\n\n")
                 return resp
+            if getattr(self, "png_tool", None) and self.calls <= (2 if self.image_failure else 1):
+                self.assertIn(self.png_tool, json.dumps(self.last_request["tools"]))
+                params = {"prompt": "fixture"} if self.png_tool == "image_generate" else {"path": "projects/output.png"}
+                await chunk({"role": "assistant", "tool_calls": [{
+                    "index": 0, "id": f"call_png_{self.calls}", "type": "function",
+                    "function": {"name": self.png_tool, "arguments": json.dumps(params)},
+                }]})
+                await chunk({}, "tool_calls")
+                await resp.write(b"data: [DONE]\n\n")
+                return resp
             if getattr(self, "delivery", False) and self.calls == 1:
                 self.assertIn(
                     "deliver_text_file", json.dumps(self.last_request["tools"])
@@ -160,6 +170,25 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
 
         mock = web.Application()
         mock.router.add_post("/v1/chat/completions", complete)
+        self.image_failure = self._testMethodName == "test_no_image_retry_after_unknown_outcome"
+        if self.image_failure or self._testMethodName == "test_large_generated_image_delivery":
+            import base64
+
+            self.submissions = []
+
+            async def catalog(request):
+                return web.json_response({"content": {"models": {"providers": {
+                    "openai": {"models": [{"id": "gpt-image-2"}]}}}}})
+
+            async def generate(request):
+                self.assertEqual(request.headers["Authorization"], "Bearer fixture")
+                self.submissions.append(await request.json())
+                if self.image_failure:
+                    return web.Response(status=503)
+                return web.json_response({"data": [{"b64_json": base64.b64encode(self.png).decode()}]})
+
+            mock.router.add_get("/catalog", catalog)
+            mock.router.add_post("/v1/images/generations", generate)
         self.external = (
             os.environ.get("DSH_CHAT2_CONTAINER_GATE") == "1"
             and self._testMethodName == "test_shared_generation_relays"
@@ -217,6 +246,9 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
             del config["agents"]
             cfg.write_text(json.dumps({**config, "installedRoster":True}))
         if self._testMethodName in ("test_installed_agent_appears_while_another_run_streams",
+                                    "test_large_workspace_image_delivery",
+                                    "test_large_generated_image_delivery",
+                                    "test_no_image_retry_after_unknown_outcome",
                                     "test_initial_open_survives_lost_ack"):
             if not Path("/opt/unitag-dsh/agent_manage/dsh_installation.py").is_file():
                 self.skipTest("requires the pinned DSH Host package converter")
@@ -1300,6 +1332,12 @@ export function apply(ctx) {
         )
         files = {b["fileName"]: b for b in blocks if b["type"] == "resource"}
         self.assertEqual(set(files), {"input.txt", "result.md"}, blocks)
+        self.assertEqual(files["input.txt"]["purpose"], "user_input")
+        self.assertEqual(files["result.md"]["mimeType"], "text/markdown")
+        self.assertEqual(files["result.md"]["purpose"], "assistant_output")
+        self.assertEqual([m["role"] for m in history if files["result.md"] in m["content"]], ["assistant"])
+        self.assertEqual([m["role"] for m in history if any(
+            b["type"] == "tool_result" for b in m["content"])], ["tool"])
         for name, expected in [
             ("input.txt", b"source-marker"),
             ("result.md", b"result-marker"),
@@ -1313,6 +1351,125 @@ export function apply(ctx) {
             )
             self.assertEqual(base64.b64decode(read["data"]), expected)
         self.assertEqual(self.calls, 2)
+
+    async def test_large_workspace_image_delivery(self):
+        await self.check_image_delivery("workspace_deliver", "output.png")
+
+    def local_image_route(self):
+        from unittest.mock import patch
+        from agent_manage.adapters.dsh.v0_2_2_rc1 import client
+
+        policy = {"catalog": str(self.provider.make_url("/catalog")), "shop": str(self.provider.make_url("/v1")),
+                  "default": str(self.provider.make_url("/not-allowed")), "quality": "low"}
+        return patch.object(client, "image_policy", return_value=policy)
+
+    async def test_no_image_retry_after_unknown_outcome(self):
+        self.png_tool = "image_generate"
+        self.release.set()
+        with self.local_image_route():
+            ws = await self.ws()
+            aid = (await self.rpc(ws, "agents.list"))["items"][0]["agentId"]
+            thread = await self.op(ws, "threads.create", agentId=aid)
+            tid, seg = thread["threadId"], thread["currentSegmentId"]
+            run = await self.op(ws, "runs.create", threadId=tid, expectedCurrentSegmentId=seg, message="send PNG")
+            for _ in range(100):
+                detail = await self.rpc(ws, "runs.get", runId=run["runId"])
+                if detail["status"] in ("completed", "failed"):
+                    break
+                await asyncio.sleep(.05)
+            self.assertEqual(detail["status"], "completed")
+            history = (await self.rpc(ws, "messages.list", threadId=tid, segmentId=seg))["items"]
+            blocks = [b for m in history for b in m["content"]]
+            self.assertEqual([b["status"] for b in blocks if b["type"] == "tool_result"], ["failed", "failed"])
+            self.assertFalse(any(b["type"] == "resource" for b in blocks))
+            self.assertEqual(len(self.submissions), 1)
+
+    async def test_large_generated_image_delivery(self):
+        with self.local_image_route():
+            await self.check_image_delivery("image_generate", "generated.png")
+        self.assertEqual(self.submissions, [{"model": "gpt-image-2", "prompt": "fixture", "n": 1,
+                                             "quality": "low", "output_format": "png"}])
+        self.assertLess(len(json.dumps(self.last_request)), 128 * 1024)
+
+    async def check_image_delivery(self, tool, filename):
+        import base64, hashlib, struct, zlib
+
+        def png_chunk(kind, body):
+            return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+        self.png_tool = tool
+        ws = await self.ws()
+        aid = (await self.rpc(ws, "agents.list"))["items"][0]["agentId"]
+        thread = await self.op(ws, "threads.create", agentId=aid)
+        tid, seg = thread["threadId"], thread["currentSegmentId"]
+        scope = dict(threadId=tid, segmentId=seg)
+        path = self.root / "native/agents/alpha/workspace/projects/output.png"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # A valid PNG larger than the private response budget must travel by reference.
+        pixels = (b"\0" + bytes(2048 * 3)) * 1400
+        png = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2048, 1400, 8, 2, 0, 0, 0))
+               + png_chunk(b"IDAT", zlib.compress(pixels, 0)) + png_chunk(b"IEND", b""))
+        if tool == "workspace_deliver":
+            path.write_bytes(png)
+        else:
+            self.png = png
+        watcher = await self.ws()
+        await self.rpc(watcher, "events.subscribe", threadId=tid)
+        self.release.set()
+        run = await self.op(ws, "runs.create", threadId=tid, expectedCurrentSegmentId=seg, message="send PNG")
+        live = []
+        while True:
+            frame = await watcher.receive_json(timeout=10)
+            self.assertNotEqual(frame["type"], "approval.updated")
+            self.assertLess(len(json.dumps(frame)), 16384)
+            if frame["type"] == "message.snapshot" and any(b["type"] == "resource" for b in frame["message"]["content"]):
+                live.append(frame["message"])
+            if frame["type"] == "run.updated" and frame["run"]["status"] in ("completed", "failed"):
+                self.assertEqual(frame["run"]["status"], "completed")
+                self.assertEqual(frame["run"]["runId"], run["runId"])
+                break
+        await watcher.close()
+        await ws.close()
+        ws = await self.ws()
+        history = (await self.rpc(ws, "messages.list", **scope))["items"]
+        self.assertLess(len(json.dumps(history)), 16384)
+        refs = [(m, b) for m in history for b in m["content"] if b["type"] == "resource"]
+        self.assertEqual(len(refs), 1)
+        message, ref = refs[0]
+        self.assertEqual((message["role"], ref["purpose"], ref["mimeType"], ref["fileName"], ref["sizeBytes"]),
+                         ("assistant", "assistant_output", "image/png", filename, len(png)))
+        self.assertEqual(live, [message])
+        self.assertEqual((await self.rpc(ws, "messages.get", **scope, messageId=message["id"]))["message"], message)
+        for edge, cursor in [("start", "newerCursor"), ("end", "olderCursor")]:
+            ids = []
+            query = dict(edge=edge)
+            for _ in range(len(history)+1):
+                page = await self.rpc(ws, "messages.list", **scope, limit=1, **query)
+                self.assertLessEqual(len(page["items"]), 1)
+                ids.extend(m["id"] for m in page["items"])
+                if not page[cursor]:
+                    break
+                query = dict(cursor=page[cursor])
+            self.assertEqual(ids, [m["id"] for m in history][::1 if edge == "start" else -1])
+        if tool == "workspace_deliver":
+            path.unlink()
+        await self.op(ws, "threads.reset", threadId=tid)
+        archived = (await self.rpc(ws, "messages.list", **scope))["items"]
+        self.assertEqual([m for m in archived if m["id"] == message["id"]], [message])
+        rid = ref["resourceId"]
+        metadata = await self.rpc(ws, "resources.get", resourceId=rid)
+        self.assertEqual(metadata["contentType"], "image/png")
+        for key in ("mimeType", "sizeBytes", "fileName", "purpose"):
+            self.assertEqual(metadata[key], ref[key])
+        sha = hashlib.sha256(png).hexdigest()
+        result = bytearray()
+        for pos in range(0, len(png), 131072):
+            chunk = await self.rpc(ws, "resources.get", resourceId=rid, offset=pos, length=131072)
+            self.assertLess(len(json.dumps(chunk)), 256 * 1024)
+            self.assertEqual((chunk["offset"], chunk["totalBytes"], chunk["sha256"], chunk["contentType"]),
+                             (pos, len(png), sha, "image/png"))
+            result.extend(base64.b64decode(chunk["data"], validate=True))
+        self.assertEqual(result, png)
 
     async def test_large_utf8_history_reference(self):
         ws = await self.ws()

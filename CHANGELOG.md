@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 1.0.034 - 2026-12-11
+
+- DSH Chat2 now projects successful image and file deliveries as assistant
+  resources in live events and history, including previously saved deliveries.
+  Original files up to 64 MiB are read in authorized chunks, not inline chat frames.
+- On configured Dola instances, ordinary DSH chat can generate one billable PNG
+  per call without an additional approval. Failed or uncertain submissions are
+  not retried within the same run. Other tool approvals are unchanged.
+
 ## 1.0.033 - 2026-12-11
 
 - WSS queue overflow now identifies each affected runtime so Chat2 can restore

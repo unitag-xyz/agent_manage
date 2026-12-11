@@ -7,7 +7,7 @@ import readline from "node:readline";
 import { createHash, randomUUID } from "node:crypto";
 import * as model from "./model.mjs";
 import { questionBroker } from "./questions.mjs";
-import { nativeFileRange } from "./resources.mjs";
+import { deliveryRow, fileMime, nativeFileRange, toolFiles } from "./resources.mjs";
 import { registerSetup } from "./setup.mjs";
 import { registerWorkspace } from "./workspace.mjs";
 import { installedInstructions, publicOrigin } from "./environment.mjs";
@@ -193,7 +193,7 @@ async function boot(p) {
         if(!ordinary.has(e.agent?.session.id)) throw Error("Unknown Agent");
         return {result:JSON.stringify({agents:[...installedNames].sort()})};
       }}),{when:({agent})=>ordinary.has(agent.session.id)});
-    registerImageTool(ctx, defineTool, ordinary, p.imagePolicy, p.key);
+    registerImageTool(ctx, defineTool, ordinary, p.imagePolicy, p.key, active);
   }
   model.setTurnKey(p.key);
   installedRoster = p.installedRoster === true;
@@ -268,6 +268,7 @@ async function boot(p) {
         callId: e.data.callId ?? e.data.message?.toolCallId,
         phase: e.type,
         isError: e.data.message?.isError,
+        deliveryRow: deliveryRow(s, e),
       });
   });
   return {};
@@ -314,30 +315,17 @@ async function open(p) {
     fail("DISPATCH_UNKNOWN");
   return handle.agent;
 }
-function row(e, omit) {
+function row(e, omit, session) {
   if (e?.type === "tool/call" || e?.type === "tool/result") {
     const call = e.type === "tool/call",
       m = e.data.message;
-    const files = call
-      ? []
-      : m.content.flatMap((b, index) =>
-          ["image", "file"].includes(b.type) && b.attachment
-            ? [
-                {
-                  type: b.type === "image" ? "imageRef" : "fileRef",
-                  index,
-                  fileName: b.attachment.name,
-                  mimeType:
-                    b.attachment.mediaType ?? "application/octet-stream",
-                  sizeBytes: b.attachment.bytes,
-                },
-              ]
-            : [],
-        );
+    const files = toolFiles(e);
+    const delivery = deliveryRow(session, e, files);
     return {
       seq: e.seq,
       timestamp: e.time,
       role: call ? "assistant" : "tool",
+      deliveryRow: delivery,
       statistics: null,
       content: [
         {
@@ -346,7 +334,7 @@ function row(e, omit) {
           ...(call ? { name: e.data.name } : {}),
           status: call ? "unknown" : m.isError ? "failed" : "completed",
         },
-        ...files,
+        ...(delivery ? [] : files),
       ],
     };
   }
@@ -378,7 +366,7 @@ function row(e, omit) {
               type: b.type === "file" ? "fileRef" : "imageRef",
               index,
               fileName: b.attachment.name,
-              mimeType: b.attachment.mediaType ?? "application/octet-stream",
+              mimeType: fileMime(b.attachment),
               sizeBytes: b.attachment.bytes,
             },
           ]
@@ -527,7 +515,7 @@ async function dispatch(method, p) {
     const step = p.back ? -1 : 1;
     let bytes = 0;
     for (; i >= 0 && i < s.seq; i += step) {
-      const m = row(s.eventAt(i), p.omit);
+      const m = row(s.eventAt(i), p.omit, s);
       if (!m) continue;
       let remaining = 4096;
       for (const b of m.content) {
@@ -547,7 +535,7 @@ async function dispatch(method, p) {
   if (method === "message") {
     const m =
       p.offset >= 0 && p.offset < s.seq
-        ? row(s.eventAt(p.offset), p.omit)
+        ? row(s.eventAt(p.offset), p.omit, s)
         : null;
     if (!m) fail("NOT_FOUND");
     return m;

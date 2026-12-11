@@ -66,8 +66,9 @@ prompt. `workspace_read {path,offset?}` reads template instructions, Skills,
 references or project source in 4096-character pages (256 KiB/file).
 `workspace_write {path,text,sha256}` writes only beneath `projects/`;
 use the last read hash, or `absent` for exclusive creation.
-`workspace_deliver {path}` exports a project file, including HTML, through
-the existing authorized attachment/resource contract. No public URL is minted.
+`workspace_deliver {path}` streams a file under `projects/` (including images
+and HTML, up to 64 MiB) to the native attachment store without applying the
+256 KiB source-editing limit. No public URL is minted.
 Paths are selected from the current session's trusted Agent workspace, not a
 caller-supplied Agent ID. Hidden files, credential names, links and hardlinks
 are refused. Ordinary manually registered runtimes do not gain these tools.
@@ -104,12 +105,16 @@ ordinary-chat tools. Instance profile writes also require approval and the priva
 instance socket. With a separately provisioned offline Chromium service on
 `/run/preview/preview.sock`, `browser_preview` returns a private desktop/mobile JPEG.
 No JS, arbitrary URL, cross-instance shell or account credentials are passed to it.
-For a recognized Dola shop, `image_generate` requires one-time approval
-and uses `gpt-image-2` with the configured quality. The shop catalog selects its
+For a recognized Dola shop, an authorized ordinary installed-Agent chat can call
+`image_generate {prompt}` directly, without a second approval. Each call may incur
+a charge and requests one PNG (`n: 1`) from `gpt-image-2` at the configured quality.
+This does not enable the tool in setup runs or change other approvals. The shop catalog selects its
 official OpenAI route or the same environment's platform image endpoint. A catalog
 failure is not permission to try another provider; image submissions are not retried.
-Only inline image data is accepted; the client does not follow a provider-supplied URL.
-The offline gate checks routing and approval, not a paid production generation.
+After an error, another attempt requires a new run. Only a single inline PNG
+from the provider is accepted (64 MiB decoded maximum); provider-supplied URLs
+are not followed. The original is saved as a file, not resized as a vision input.
+The offline gate uses a loopback provider, not a paid production generation.
 Run `python tests/dsh_browser_container_gate.py` against the two local candidate images.
 
 Template library prerequisites declared by `bin` are checked against executables
@@ -242,9 +247,15 @@ runtime directory. Do not move a runtime ID to a different data set.
 - Configured vision routes accept inline images. Non-vision routes also accept
   files. Valid UTF-8 TXT/Markdown/CSV/JSON up to 64 KiB can enter the model
   context; a downloadable PDF or ZIP is not evidence that the model parsed it.
-  The content-only `deliver_text_file` tool emits a durable native file in the
-  owning tool result without granting shell access. Resource IDs resolve via
-  the authorized message/block, never a caller-provided path or attachment ID.
+- Successful `image_generate`, `workspace_deliver` and `deliver_text_file` results
+  retain their tool status and expose a separate assistant message containing
+  `type: "resource"`, `purpose: "assistant_output"`, `mimeType`, `fileName`,
+  `sizeBytes` and `resourceId`. Deduplicate `message.snapshot`, `messages.list`
+  and `messages.get` by message ID in the same thread and segment. Use the
+  returned cursors even when a page separates the result from its delivery.
+  Read bytes with `resources.get` (128 KiB per WSS request, verify SHA-256).
+  IDs resolve via the authorized message/block, never a caller-provided path
+  or attachment ID. No attachment bytes are copied into the chat event.
 - An instance platform lease can prepare an upload, PUT binary bytes and pass
   the receipt to `runs.create`. Discover `attachmentUploads` in capabilities:
   the shared platform limits are 64 MiB/file, 128 MiB/turn and 50 files. The
@@ -334,7 +345,7 @@ Manager must include the link script.
 | Browser approval/question cards | Manager events, reconnect reads and scoped writes work. Chat2 needs to consume them; late replies to timed questions require native continued-question projection/resumption. |
 | Other native commands, template refresh | Need explicit operator-granted plugins and a trusted implemented refresh target. Static template IDs are only for display. Do not infer permissions or native refresh from a slug. |
 | Permanent thread deletion | The pinned session persistence/handle contract is append-only; the workspace controller exposes archive/unarchive. Archiving does not erase a transcript. Do not implement delete as archive. |
-| Generated media and sharing | Native file/image receipts can be projected when provided. This minimal profile has no image/audio/video generation provider. A verified original does not imply a thumbnail, generation usage, public share or universal document extraction. These need a producer or another service. |
+| Generated media and sharing | Recognized shop profiles support the image tool described above, not an audio/video generation provider. A verified original does not imply a thumbnail, generation usage, public share or universal document extraction. |
 | Subscriptions and cost | No universal provider subscription counters or price receipt can be derived from session tokens. Wallet/billing and Codex login are outside this comparison. |
 | Reconnect after native process death | Recover history/committed operation data, not a live model call. A lost response has unknown outcome and is not sent again. |
 | Raw event replay | Re-read thread/run and history after subscribing. Live deltas are transient; full durable events are not replayed as live text. |

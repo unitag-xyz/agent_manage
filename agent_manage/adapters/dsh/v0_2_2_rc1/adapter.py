@@ -245,6 +245,7 @@ class DshAdapter:
                 "resourceId": p["resourceId"],
                 "contentType": r["mimeType"],
                 "totalBytes": r["sizeBytes"],
+                **{k: r[k] for k in ("mimeType", "sizeBytes", "fileName", "purpose") if k in r},
             }
         if method in WRITES:
             async with self.lock:
@@ -378,10 +379,11 @@ class DshAdapter:
             return {"threadId": row["id"], **await self.client.exchange(method, args)}
         omit = p.get("omitThinking", False)
         if method == "messages.get":
-            off = self.position(p["messageId"], seg, {"msg"})
+            off = self.position(p["messageId"], seg, {"msg", "delivery"})
+            delivery = p["messageId"].startswith("delivery:")
             if "ref" in p:
                 ref = p["ref"]
-                if ref not in (f"preview:{seg}:{off}:0", f"preview:{seg}:{off}:1"):
+                if delivery or ref not in (f"preview:{seg}:{off}:0", f"preview:{seg}:{off}:1"):
                     raise APIError(
                         "INVALID_ARGUMENT", "Reference does not match this message"
                     )
@@ -389,32 +391,57 @@ class DshAdapter:
             raw = await self.client.exchange(
                 "message", {**args, "offset": off, "omit": omit}
             )
+            if delivery:
+                raw = raw.get("deliveryRow")
+                if not raw:
+                    raise APIError("NOT_FOUND", "No delivery at this position")
             return {"message": self.dto(row["id"], seg, raw)}
         limit = p.get("limit", 30)
         if type(limit) != int or not 1 <= limit <= 200:
             raise APIError("INVALID_ARGUMENT", "Invalid page size")
         back = p.get("edge", "end") == "end"
         offset = None
+        prefix = None
         if p.get("cursor"):
+            offset = self.position(p["cursor"], seg, {"older", "newer", "olderTool", "newerDelivery"})
             prefix = p["cursor"].split(":", 1)[0]
-            offset = self.position(p["cursor"], seg, {"older", "newer"})
-            back = prefix == "older"
+            back = prefix in ("older", "olderTool")
         page = await self.client.exchange(
             "page",
             {**args, "back": back, "offset": offset, "limit": limit, "omit": omit},
         )
-        rows = page["rows"]
-        first, last = (rows[0]["seq"], rows[-1]["seq"]) if rows else (0, 0)
+        # A delivery shares a native event with its tool result. A page may split the pair.
+        rows = []
+        for item in page["rows"]:
+            rows.append(item)
+            if item.get("deliveryRow"):
+                rows.append(item["deliveryRow"])
+        if prefix in ("olderTool", "newerDelivery"):
+            index = -1 if back else 0
+            required = "delivery" if back else "deliveryRow"
+            if not rows or rows[index]["seq"] != offset or not rows[index].get(required):
+                raise APIError("INVALID_ARGUMENT", "Invalid delivery cursor")
+            rows.pop(index)
+        more = page["more"] or len(rows) > limit
+        rows = rows[-limit:] if back else rows[:limit]
+        older = newer = None
+        if rows:
+            first, last = rows[0]["seq"], rows[-1]["seq"]
+            has_older, has_newer = (more, offset is not None) if back else (offset is not None, more)
+            if rows[0].get("delivery"):
+                older = f"olderTool:{seg}:{first}"
+            elif first and has_older:
+                older = f"older:{seg}:{first - 1}"
+            if rows[-1].get("deliveryRow"):
+                newer = f"newerDelivery:{seg}:{last}"
+            elif has_newer:
+                newer = f"newer:{seg}:{last + 1}"
         return {
             "threadId": row["id"],
             "segmentId": seg,
             "items": [self.dto(row["id"], seg, r, omit) for r in rows],
-            "olderCursor": f"older:{seg}:{first - 1}"
-            if first and ((back and page["more"]) or (not back and offset is not None))
-            else None,
-            "newerCursor": f"newer:{seg}:{last + 1}"
-            if rows and ((not back and page["more"]) or (back and offset is not None))
-            else None,
+            "olderCursor": older,
+            "newerCursor": newer,
             "segment": {
                 "segmentId": seg,
                 "isCurrent": seg == segments[-1],
@@ -463,30 +490,33 @@ class DshAdapter:
         }
 
     def dto(self, thread, seg, r, omit=False):
-        mid = f"msg:{seg}:{r['seq']}"
+        native_mid = f"msg:{seg}:{r['seq']}"
+        mid = f"delivery:{seg}:{r['seq']}" if r.get("delivery") else native_mid
         content = []
         for i, b in enumerate(r["content"]):
             if b["type"] in ("imageRef", "fileRef"):
+                metadata = {
+                    "mimeType": b["mimeType"],
+                    "sizeBytes": b["sizeBytes"],
+                    "fileName": b.get("fileName"),
+                    "purpose": {"user": "user_input", "assistant": "assistant_output"}.get(r["role"], "tool_output"),
+                }
                 ref = self.store.object(
                     "resource",
                     self.runtime_id,
-                    f"{mid}:{b['index']}",
+                    f"{native_mid}:{b['index']}",
                     {
                         "threadId": thread,
                         "segmentId": seg,
                         "seq": r["seq"],
                         "index": b["index"],
-                        "mimeType": b["mimeType"],
-                        "sizeBytes": b["sizeBytes"],
+                        **metadata,
                     },
                 )
                 b = {
                     "type": "resource",
                     "resourceId": ref,
-                    "mimeType": b["mimeType"],
-                    "sizeBytes": b["sizeBytes"],
-                    "fileName": b.get("fileName"),
-                    "purpose": "input" if r["role"] == "user" else "output",
+                    **metadata,
                 }
             content.append({**b, "blockId": f"{mid}:{i}"})
         return {
@@ -868,6 +898,12 @@ class DshAdapter:
                     "activity": {"kind": "tool", "name": name, "toolCallId": call_id, "phase": phase},
                 },
             )
+            if phase == "tool/result" and status == "completed" and f.get("deliveryRow"):
+                await self.publish(
+                    self.runtime_id,
+                    t,
+                    {"type": "message.snapshot", "runId": rid, "message": self.dto(t, s, f["deliveryRow"])},
+                )
 
     def lost(self):
         for r in self.live.values():

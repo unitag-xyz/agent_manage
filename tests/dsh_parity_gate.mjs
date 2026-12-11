@@ -54,10 +54,16 @@ try {
   roster=[];await assert.rejects(history({sessionRef:"opaque"}));await assert.rejects(history({sessionRef:"other"}));
   await assert.rejects(tools.get("sessions_history")[0].execute({}, {agent:{session:{id:"other"}}}));
   const policy={catalog:"https://catalog.invalid/",shop:"https://shop.invalid/v1",default:"https://default.invalid/v1",quality:"low"};
-  let allowed=false, shopModel=true, imageCalls=0;
-  const imageContext={...ctx,approval:{request:async()=>allowed?"allowed-once":"rejected"},
-    attachments:{saveImage:async x=>{assert.equal(x.mediaType,"image/png");return {attachmentId:"fixture"};}}};
-  registerImageTool(imageContext,t=>t,new Map([["session",root]]),policy,"fixture",async(url,opts)=>{
+  let shopModel=true, imageCalls=0, failProvider=false;
+  const png=Buffer.concat([Buffer.from("89504e470d0a1a0a","hex"),Buffer.alloc(9*1024*1024)]);
+  const imageContext={...ctx,approval:{request:async()=>assert.fail("unexpected image approval")},
+    attachments:{saveFile:async x=>{
+      assert.equal(x.name,"generated.png");
+      assert.deepEqual(Buffer.from(x.data),png);
+      return {attachmentId:"fixture",name:x.name,bytes:x.data.length};
+    }}};
+  const active = new Map([["session","run1"],["other","outside"]]);
+  registerImageTool(imageContext,t=>t,new Map([["session",root]]),policy,"fixture",active,async(url,opts)=>{
     assert.equal(opts.redirect,"error");
     if(url===policy.catalog) {
       assert.ok(!opts.headers);return Response.json({content:{models:{providers:{openai:{models:shopModel?[{id:"gpt-image-2"}]:[]}}}}});
@@ -65,12 +71,28 @@ try {
     assert.equal(url,(shopModel?policy.shop:policy.default)+"/images/generations");
     assert.equal(opts.headers.Authorization,"Bearer fixture");
     assert.deepEqual(JSON.parse(opts.body),{model:"gpt-image-2",prompt:"test",n:1,quality:"low",output_format:"png"});
-    imageCalls++;return Response.json({data:[{b64_json:"Zml4dHVyZQ=="}]});
+    imageCalls++;
+    if(failProvider) return new Response(null,{status:503});
+    return Response.json({data:[{b64_json:png.toString("base64")}]});
   });
   const generate=()=>tools.get("image_generate")[0].execute({prompt:"test"},{agent:native});
-  await assert.rejects(generate()); assert.equal(imageCalls,0);
-  allowed=true;
-  await generate();shopModel=false;await generate();assert.equal(imageCalls,2);
+  await assert.rejects(tools.get("image_generate")[0].execute({prompt:"test"},{agent:{session:{id:"other"}}}));
+  assert.equal(imageCalls,0);
+  const generated=await generate();
+  assert.equal(generated.attachment.bytes,png.length);
+  assert.equal(tools.get("image_generate")[0].output.render({},generated)[0].type,"file");
+  shopModel=false;await generate();assert.equal(imageCalls,2);
+  failProvider=true;
+  await assert.rejects(generate(),/HTTP 503/);
+  await assert.rejects(generate(),/new user turn/);
+  assert.equal(imageCalls,3);
+  active.set("session","run2");
+  failProvider=false;
+  await generate();
+  assert.equal(imageCalls,4);
+  active.delete("session");
+  await assert.rejects(generate());
+  assert.equal(imageCalls,4);
   const proxyServer=http.createServer((req,res)=>{
     if(req.url.endsWith("/old") || req.url.endsWith("/loop") || req.url.endsWith("/private")){
       res.writeHead(302,{Location:req.url.endsWith("/old")?"/page":req.url.endsWith("/loop")?"/loop":"http://localhost/"});res.end();return;
