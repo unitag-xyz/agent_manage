@@ -43,6 +43,7 @@ converter and live bridge; a generic DSH npm installation alone is not a Host im
 | `add-agent`, `add-agents` | Install a separate preset/workspace. A batch names already verified staged templates; local callers may supply a digest per staged ZIP. Each addition is idempotent, not an all-or-nothing batch transaction. |
 | `reinstall-agent` | Retry a failed attachment with a verified ZIP, or repair an existing Agent without discarding sessions and user files. A conflicting user and upstream edit fails before replacing managed files. |
 | `refresh-agent` | Update an existing Agent from a staged verified template, not a missing Agent. No model catalog refresh, forced overwrite or service restart. |
+| `update-model` | Fetch the shop catalog again and replace the instance's model list. See below. |
 | `agents-list`, `check-server-status`, `current-model`, `models` | Read the live roster/bridge status or the configured instance model(s). No provider credentials in results. |
 
 The generated private `/var/lib/unitag-dsh/chat2.json` is the configPath for a local
@@ -53,10 +54,33 @@ existing runs. This does not mint a ticket, expand a grant, or generate Host bin
 OpenClaw hooks/plugins, channel management, gateway tokens, deletion by OpenClaw
 installation ID and the OpenClaw segment CLI are not emulated.
 
+`update-model` keeps the provider route, key and public URL. The current default stays
+if the shop still publishes it; otherwise the default follows OpenClaw's preference
+order. A thread whose chosen model was withdrawn uses the default. If the catalog is
+unavailable or has no chat model on the shop's own route, the command fails and nothing
+changes. `--dry-run` reports `added` and `removed` without writing. `applied` is:
+
+| `applied` | Meaning |
+| --- | --- |
+| `now` | The chat worker restarted with the new list. The container and website kept running. |
+| `when_idle` | A reply, native job or background command is running. The worker restarts after it ends; a background service must be stopped first. |
+| `next_use` | No default chat relay is running. The next start or roster read uses the list. |
+| `restart_required` | The relay was started by an older release, or its worker has exited. Restart the container to use the stored list. |
+
+Requests made during the restart wait for the new worker. If it rejects the list, the
+command fails and the previous list stays in service. As after any worker restart, task
+IDs end and earlier conversations are not offered to cross-session history tools.
+The shared Manager accepts a changed model list within a container generation only from
+this release on; an older running Manager reports `RUNTIME_MISMATCH`.
+`dola.models.refresh` remains unsupported on the DSH v1 API.
+
+DSH reserves 65,536 tokens for compaction when an existing conversation changes model,
+so switching it to a model with a smaller context window fails natively.
+
 Do not substitute thread-scoped Chat2 operations for instance CLI operations:
 `threads.models.update` is not `set-model` (changing every session's default);
 `messages.list` is not an implementation of the old OpenClaw cursor/ref CLI.
-`update-model`, `set-model`, `delete-agent`, `add-skill`, `agent-install`,
+`set-model`, `delete-agent`, `agent-install`,
 `agents-start`, channel commands, `codex-*`, `current-gateway-token` and
 `sessions-segments-*` return unsupported on this DSH local port. Direct
 `activate-instance` can initialize model configuration like `configure-instance`;
@@ -319,8 +343,8 @@ never reads native configuration from mountRoot. The container-side command is
 Set the expected Linux peer UID for the actual relay hop. The Host-side
 generation directory must be root-owned and not peer-writable; never expose
 the socket to browsers, the public network or other instances. Probe and
-connect match runtime and generation; incompatible versions and in-generation
-catalog changes fail closed. Publish a new generation on rebuild. The native
+connect match runtime and generation; incompatible versions and removed or changed
+Agents fail closed. Publish a new generation on rebuild. The native
 worker outlives a browser, and an idle private connection closes once the last
 browser and active run are gone. Do not share the private policy, workspaces
 or attachment directories across tenants. A dedicated container can use the

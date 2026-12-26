@@ -2,8 +2,10 @@ import json
 import os
 import tempfile
 import hashlib
+import socket
 import subprocess
 import sys
+import threading
 import unittest
 import zipfile
 from pathlib import Path
@@ -157,6 +159,93 @@ class DshLocalTests(unittest.TestCase):
         with patch("agent_manage.adapters.dsh.factory.installed_version", return_value="0.3"):
             with self.assertRaises(APIError):
                 resolve_engine("dsh").open_local(LocalOptions("add-agent", None, None, False, None, None))
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX") and os.name == "posix", "requires Unix sockets")
+    def test_update_model_replaces_the_list_and_reports_when_chat_uses_it(self):
+        from agent_manage.adapters.dsh.v0_2_2_rc1.execution import Local
+        route = "https://api.dola.io/aigateway/shop/v1"
+        old = {"id": "gone", "baseUrl": route, "api": "openai-completions", "maxTokens": 1024, "alternatives": [
+            {"id": "kept", "contextWindow": 4096, "vision": True, "reasoningEfforts": {"low": "low"}}, {"id": "dropped"}]}
+
+        def catalog(*rows, base=route):
+            return {"content": {"models": {"providers": {"p": {
+                "api": "openai-completions", "baseUrl": base, "models": list(rows)}}}}}
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cli = Local(False, root)
+            cli.relays = root / "relays"
+            with self.assertRaises(APIError):
+                cli.operation("update_model_catalog")()
+            settings = {"key": "test-only", "model": old, "installedRoster": True, "publicBaseUrl": "https://x.invalid"}
+
+            def reset():
+                cli.policy.write_text(json.dumps(settings))
+                cli.policy.chmod(0o600)
+
+            def update(payload, reply=None, manager=cli):
+                """Answer like a running relay; None means there is none, b"" an older release."""
+                reset()
+                server = None
+                if reply is not None:
+                    cli.relays.mkdir(mode=0o700, exist_ok=True)
+                    path = cli.relays / ("a" * 64 + ".sock")
+                    path.unlink(missing_ok=True)
+                    server = socket.socket(socket.AF_UNIX)
+                    server.bind(str(path))
+                    server.listen()
+                    asked = []
+
+                    def serve():
+                        peer, _ = server.accept()
+                        with peer, peer.makefile("rb") as stream:
+                            asked.append((json.loads(stream.readline()), json.loads(cli.policy.read_text())))
+                            peer.sendall(reply)
+                    thread = threading.Thread(target=serve, daemon=True)
+                    thread.start()
+                with patch("agent_manage.adapters.dsh.v0_2_2_rc1.execution.fetch_catalog", return_value=payload):
+                    try:
+                        return manager.update_model_catalog()
+                    finally:
+                        if server:
+                            thread.join(5)
+                            server.close()
+                            [(hello, seen)] = asked
+                            self.assertEqual(hello, {"mode": "models.refresh", "generation": "a" * 64})
+                            self.assertNotEqual(seen, settings)
+
+            new = catalog({"id": "z-new", "contextWindow": 8192, "input": ["text"]}, {"id": "kept"},
+                          {"id": "vendor/deepseek-v4-pro"})
+            result = update(new)
+            self.assertNotIn("test-only", json.dumps(result))
+            self.assertEqual((result["current_model_before"], result["current_model_after"], result["applied"]),
+                             ("gone", "vendor/deepseek-v4-pro", "next_use"))
+            self.assertEqual((result["added"], result["removed"]),
+                             (["vendor/deepseek-v4-pro", "z-new"], ["dropped", "gone"]))
+            self.assertFalse(result["restart_required"])
+            stored = json.loads(cli.policy.read_text())
+            self.assertEqual(cli.policy.stat().st_mode & 0o077, 0)
+            self.assertEqual({k: v for k, v in stored.items() if k != "model"},
+                             {k: v for k, v in settings.items() if k != "model"})
+            self.assertEqual(stored["model"], {
+                "id": "vendor/deepseek-v4-pro", "baseUrl": route, "api": "openai-completions", "maxTokens": 1024,
+                "alternatives": [old["alternatives"][0], {"id": "z-new", "contextWindow": 8192, "vision": False}]})
+            for reply, applied in ((b'{"state":"applied"}\n', "now"), (b'{"state":"busy"}\n', "when_idle"),
+                                   (b'{"state":"exited"}\n', "restart_required"), (b"", "restart_required")):
+                result = update(new, reply)
+                self.assertEqual((result["applied"], result["restart_required"]),
+                                 (applied, applied == "restart_required"))
+                self.assertEqual(json.loads(cli.policy.read_text()), stored)
+            with self.assertRaises(APIError):
+                update(new, b'{"state":"failed"}\n')
+            self.assertEqual(json.loads(cli.policy.read_text()), settings)
+            # An unusable catalog, or one with only gateway-wide rows, never empties an instance.
+            for payload in (None, catalog(), catalog({"id": "kept"}, base="https://api.dola.io/aigateway/v1")):
+                with self.assertRaises(APIError):
+                    update(payload)
+                self.assertEqual(json.loads(cli.policy.read_text()), settings)
+            self.assertTrue(update(new, manager=Local(True, root))["dry_run"])
+            self.assertEqual(json.loads(cli.policy.read_text()), settings)
 
     def test_model_settings_are_private_and_public_url_is_not_a_provider(self):
         from agent_manage.adapters.dsh.v0_2_2_rc1.execution import Local

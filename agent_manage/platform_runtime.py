@@ -192,8 +192,16 @@ class SharedPlatformRuntimePool:
         if value is None or value["bindingId"] != generation:
             return False
         current = self.pools.get(runtime)
-        return (current is None or current[0]["bindingId"] != generation or current[0] == value
+        return (current is None or current[0]["bindingId"] != generation or self._serves(current, value)
                 or self._allows_refresh(current, value))
+
+    @staticmethod
+    def _serves(current, value):
+        """Whether the pool made for current[0] stays valid for the published binding."""
+        if current[0] == value:
+            return True
+        defers = getattr(current[1].host, "defers_profile_change", None)
+        return value is not None and defers is not None and defers(current[0], value)
 
     @staticmethod
     def _allows_refresh(current, value):
@@ -214,7 +222,7 @@ class SharedPlatformRuntimePool:
         if value is None or value["bindingId"] != generation:
             raise APIError("RUNTIME_MISMATCH", "The Host binding is no longer current")
         current = self.pools.get(runtime)
-        if current is not None and current[0] == value:
+        if current is not None and self._serves(current, value):
             return current[1]
         if current is not None and current[0]["bindingId"] == generation and not self._allows_refresh(current, value):
             raise APIError("RUNTIME_MISMATCH", "A Host binding cannot change within a generation")
@@ -229,7 +237,7 @@ class SharedPlatformRuntimePool:
                     or mount.is_relative_to(other_pool.mount) or other_pool.mount.is_relative_to(mount)):
                 raise APIError("RUNTIME_MISMATCH", "Runtime mounts and relay bindings must be distinct")
         def require_current():
-            if self.profile(runtime) != value:
+            if not self._serves((value, pool), self.profile(runtime)):
                 raise APIError("RUNTIME_MISMATCH", "The Host binding is no longer current")
         factory = platform_host_factory(value.get("engine", DEFAULT_ENGINE))
         pool = PlatformRuntimePool(self.root, self.audience, factory.shared_profile(value, self.relays),

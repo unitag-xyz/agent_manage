@@ -30,6 +30,7 @@ try {
   for(let i=0;i<100;i++){readback=await run("process",{jobId:reader.jobId,action:"log"});
     if(readback.status!=="running")break;await new Promise(r=>setTimeout(r,10));}
   assert.equal(readback.status,"completed");assert.equal(readback.stdout,"from-chat\n");
+  assert.equal(close.running(),true);
   await run("process",{jobId:j.jobId,action:"cancel"});
   const slow=await run("exec",{command:"sleep 30",timeoutMs:150});
   assert.equal(slow.status,"timed_out");assert.equal((await run("process",{jobId:j.jobId})).status,"cancelled");

@@ -62,6 +62,17 @@ MODEL_GATEWAYS: dict[str, dict[str, str]] = {
     for name, gateway in MODEL_GATEWAY_CONFIGS.items()
 }
 
+# Default model order when the current default leaves the catalog.
+PREFERRED_PRIMARY_MODEL_IDS = (
+    "deepseek-v4-flash",
+    "deepseek-v4-pro",
+    "gpt-5.4",
+    "gpt-5.3-codex",
+    "gpt-5.4-nano",
+    "gpt-5.4-mini",
+    "gpt-5-nano",
+)
+
 
 def normalize_shop(shop: str | None) -> str:
     resolved = (shop or DEFAULT_AI_SHOP).strip().strip("/")

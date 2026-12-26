@@ -4,6 +4,7 @@ import copy
 import hashlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -71,9 +72,19 @@ class HostBindingTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(adapter.start_probes or adapter.thread_watches or adapter.pending_tools)
 
     async def asyncSetUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(dir=(
+            self.private_parent() if self._testMethodName == "test_chat2_binary_upload_to_openclaw" else None))
         self.root = Path(self.tmp.name).resolve()
         self.services = []
+
+    def private_parent(self):
+        """Uploads reject a volume below a directory that others can write, such as Linux /tmp."""
+        for path in (Path(tempfile.gettempdir()).resolve(), Path.home().resolve(), Path("/run")):
+            if os.access(path, os.W_OK) and not any(
+                    info.st_mode & 0o022 or info.st_uid not in (0, os.geteuid())
+                    for info in (parent.stat() for parent in (path, *path.parents))):
+                return path
+        self.skipTest("requires a temporary directory whose parents only the owner can write")
 
     async def asyncTearDown(self):
         for service in self.services:
@@ -247,6 +258,13 @@ class HostBindingTest(unittest.IsolatedAsyncioTestCase):
                     self.fail("Operation did not settle")
 
                 async with await chat("owner") as owner, await chat("other-account") as intruder:
+                    if not over_websocket:
+                        # A container created without the volume: Chat works, uploads are not offered.
+                        capabilities = (await rpc(owner, "capabilities.get"))["result"]
+                        self.assertNotIn("attachmentUploads", capabilities)
+                        self.assertEqual("ready", capabilities["methods"]["runs.create"]["readiness"])
+                        self.assertEqual("unsupported", capabilities["methods"]["attachments.prepare"]["support"])
+                        (root / "config" / NATIVE_ROOT.rsplit("/", 1)[1]).mkdir()
                     capabilities = await rpc(owner, "capabilities.get")
                     capability = "attachmentInlineFiles" if over_websocket else "attachmentUploads"
                     other_capability = "attachmentUploads" if over_websocket else "attachmentInlineFiles"

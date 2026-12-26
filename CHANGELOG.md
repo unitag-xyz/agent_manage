@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.035 - 2026-12-26
 
 - DSH Chat2 and the `models` command now show each model's published catalog name
   instead of its ID, including for existing shop installations. Models that share a
@@ -9,10 +9,21 @@
 - New DSH installations on the global gateway discover the shop's chat models again
   when its catalog lists the equivalent `api.unitag.xyz` address. Requests and
   credentials still use the configured gateway. Existing installations recover missing
-  context windows on worker restart, but keep their current model list.
+  context windows on worker restart, but keep their current model list until
+  `update-model` is run.
+- `update-model` now works on DSH instances. It fetches the shop catalog again, stores
+  the new list and restarts only the DSH chat worker once no reply or background
+  command is running; the container keeps running and history is kept. The default
+  model stays if it is still published, otherwise it follows OpenClaw's preference
+  order, and conversations on a withdrawn model use the default. The shared Manager
+  must run this version before the command is used on its instances.
 - DSH accepts up to 512 chat models per instance, matching OpenClaw Chat2, instead of
   64. An instance installed with more than 64 models cannot start its DSH worker on
   1.0.034 or earlier; reduce its private model list before rolling back.
+- Turning on Chat2 file transports for OpenClaw no longer disconnects running
+  containers. They keep their current Chat, and `attachmentUploads` is only offered
+  when the container was created with the attachment volume. Manager logs a warning
+  when uploads are enabled but the volume is not ready.
 - DSH `capabilities.get` now reports `validation`, `maxHistoryLimit`,
   `historyByteBudget`, `segmentPrecondition` and `nativeSegmentCAS` like OpenClaw.
   `adapterVersion` is now the Manager version; the DSH version stays in `engineVersion`.

@@ -36,7 +36,9 @@ def public_agents(config):
     }
 
 
-def public_manifest(config, version):
+def public_model(model):
+    """The selectable models without the provider route."""
+
     def describe(model):
         return {
             "id": model["id"],
@@ -46,23 +48,41 @@ def public_manifest(config, version):
             ),
         }
 
-    m = config["model"]
+    return {**describe(model), "alternatives": [describe(o) for o in model.get("alternatives", [])]}
+
+
+def checked_model(model):
+    """Validate a list reported by the container before the shared Manager uses it."""
+
+    rows = model.get("alternatives") if isinstance(model, dict) else None
+    rows = [model, *rows] if isinstance(rows, list) and len(rows) < 512 else []
+    if not rows or not all(
+        isinstance(row, dict)
+        and isinstance(row.get("id"), str) and 0 < len(row["id"]) <= 200
+        and type(row.get("vision")) is bool
+        and isinstance(row.get("reasoningEfforts"), dict)
+        for row in rows
+    ) or len({row["id"] for row in rows}) != len(rows):
+        raise APIError("RUNTIME_MISMATCH", "Invalid DSH model list")
+    return model
+
+
+def public_manifest(config, version):
     return {
         "version": version,
         **({"installedRoster": True} if config.get("installedRoster") is True else {}),
-        "model": {
-            **describe(m),
-            "alternatives": [describe(o) for o in m.get("alternatives", [])],
-        },
+        "model": public_model(config["model"]),
         "agents": public_agents(config),
     }
 
 
 def compatible_manifest(previous, current):
+    """Installed instances may add Agents and refresh models; anything else needs a new generation."""
+
     if previous == current:
         return True
     return (previous.get("installedRoster") is True and current.get("installedRoster") is True
-            and previous["version"] == current["version"] and previous["model"] == current["model"]
+            and previous["version"] == current["version"]
             and all(name in current["agents"] and (
                 data == current["agents"][name] or
                 "templateIdentify" not in data and data.get("name") == current["agents"][name].get("name")
@@ -138,6 +158,12 @@ class RelayClient:
                 raise APIError(
                     "RUNTIME_MISMATCH", "DSH catalog changed within a generation"
                 )
+            if m.get("installedRoster") is True:
+                try:
+                    await self.event({"event": "models.updated", "model": m["model"]})
+                except BaseException:
+                    w.close()
+                    raise
             self.writer = w
             self.task = asyncio.create_task(self.read(r, w))
 
@@ -165,7 +191,7 @@ class RelayClient:
                         )
                     else:
                         f.set_result(frame["result"])
-        except (ConnectionError, ValueError, KeyError):
+        except (ConnectionError, ValueError, KeyError, APIError):
             pass
         finally:
             w.close()

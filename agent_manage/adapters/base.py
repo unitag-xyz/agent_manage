@@ -158,6 +158,10 @@ class PlatformHostOptions(Protocol):
     @staticmethod
     def allows_profile_refresh(old: dict, new: dict) -> bool: ...
     @staticmethod
+    def defers_profile_change(old: dict, new: dict) -> bool:
+        """Whether connections made for `old` keep working until a new pool reads `new`."""
+        ...
+    @staticmethod
     def website_retired(mount: str, site: dict) -> bool: ...
 
 

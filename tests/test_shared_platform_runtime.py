@@ -55,6 +55,52 @@ class SharedPlatformRuntimeTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await pool.close()
 
+    async def test_enabling_attachments_never_disconnects_a_running_container(self):
+        with tempfile.TemporaryDirectory(dir="/run") as directory:
+            root = Path(directory)
+            bindings, relays = root / "bindings", root / "relays"
+            bindings.mkdir()
+            relays.mkdir()
+            gen = "f" * 64
+            original = dict(instanceIdentify="alpha", bindingId=gen, mountRoot=str(root / "mnt"),
+                            gatewayOriginDomain="agent.example", nativeVersion="2026.7.1")
+            write = lambda **changes: (bindings / "alpha.json").write_text(json.dumps({**original, **changes}))
+            manager = lambda: SharedPlatformRuntimePool(root / "private", "test", {
+                "bindingDirectory": str(bindings), "relayDirectory": str(relays)})
+            shared, restarted = manager(), manager()
+            try:
+                write()
+                running = shared.select("alpha", gen)
+                for flags in ({"attachmentUploads": True}, {"attachmentInlineFiles": True},
+                              {"attachmentUploads": True, "attachmentInlineFiles": True}, {"attachmentUploads": False}):
+                    write(**flags)
+                    self.assertTrue(shared.admits("alpha", gen))
+                    self.assertIs(shared.select("alpha", gen), running)
+                    running.binding_guard()
+                    self.assertFalse(running.host.http_uploads or running.host.inline_files)
+                # Nothing else may change with the flag, and it must be a real boolean.
+                for changes in ({"attachmentUploads": True, "mountRoot": str(root / "other")}, {"attachmentUploads": "yes"}):
+                    write(**changes)
+                    self.assertFalse(shared.admits("alpha", gen))
+                    with self.assertRaises(APIError):
+                        shared.select("alpha", gen)
+                    with self.assertRaises(APIError):
+                        running.binding_guard()
+                self.assertFalse(running.closed)
+                write(attachmentUploads=True)
+                enabled = restarted.select("alpha", gen)
+                self.assertTrue(enabled.host.http_uploads)
+                # Turning it off again applies at once, on a new pool.
+                write()
+                with self.assertRaises(APIError):
+                    enabled.binding_guard()
+                self.assertFalse(restarted.select("alpha", gen).host.http_uploads)
+                await asyncio.gather(*restarted.retiring)
+                self.assertTrue(enabled.closed)
+            finally:
+                await shared.close()
+                await restarted.close()
+
     async def test_export_socket_is_separate_from_private_state_and_not_peer_writable(self):
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory(dir="/run") as directory:

@@ -9,6 +9,7 @@ from ....core.errors import APIError
 from ....core.runtime import CURRENT_WRITE_GUARD
 from ....core.store import now_ms
 from ...base import InlineAttachments, RuntimeAdapter
+from ..relay_link import checked_model
 from ..version import NATIVE_TESTED
 from .catalog import display_names
 from .client import Native
@@ -91,7 +92,17 @@ class DshAdapter(RuntimeAdapter):
         self.indexed_agents = set()
         self.initial_open_lock = asyncio.Lock()
         self.live = {}
-        model = config["model"]
+        self.set_models(config["model"])
+        self.lock = asyncio.Lock()
+        if relay is None:
+            self.upload_delivery = LocalUploadDelivery(context.state_dir)
+            self.client = Native(context, config, self.event, self.lost)
+        else:
+            self.client = relay.client(self.event, self.lost)
+            self.upload_delivery = self.client
+        self.idle_relay = False
+
+    def set_models(self, model):
         self.default = model["id"]
         self.models = {
             o["id"]: list(o.get("reasoningEfforts") or {})
@@ -118,14 +129,6 @@ class DshAdapter(RuntimeAdapter):
             5 * 1024 * 1024,
             "Image exceeds 5 MiB",
         )
-        self.lock = asyncio.Lock()
-        if relay is None:
-            self.upload_delivery = LocalUploadDelivery(context.state_dir)
-            self.client = Native(context, config, self.event, self.lost)
-        else:
-            self.client = relay.client(self.event, self.lost)
-            self.upload_delivery = self.client
-        self.idle_relay = False
 
     def capabilities(self):
         # A worker that has not started yet is ready: the first request starts it.
@@ -482,15 +485,23 @@ class DshAdapter(RuntimeAdapter):
     def args(self, row, seg):
         return {"session": seg, "agent": self.agents[row["data"]["agentId"]][0]}
 
+    def chosen(self, data):
+        """A thread's own model and effort; the instance default once its model is withdrawn."""
+        model = data.get("modelId")
+        if model is not None and model not in self.models:
+            return None, None
+        effort = data.get("effort")
+        return model, effort if effort in self.models[model or self.default] else None
+
     async def selection(self, row, method):
-        data = row["data"]
-        mid = data.get("modelId") or self.default
+        chosen, effort = self.chosen(row["data"])
+        mid = chosen or self.default
         if method == "threads.models.list":
             names = display_names(self.models, await self.client.model_names())
             return {
                 "threadId": row["id"],
                 "modelId": mid,
-                "usesDefault": not data.get("modelId"),
+                "usesDefault": chosen is None,
                 "canRestoreDefault": True,
                 "items": [
                     {"modelId": m, "name": names[m], "available": True}
@@ -501,7 +512,7 @@ class DshAdapter(RuntimeAdapter):
         return {
             "threadId": row["id"],
             "modelId": mid,
-            "thinkingLevel": data.get("effort"),
+            "thinkingLevel": effort,
             "thinkingDefault": None,
             "thinkingLevels": [{"id": v} for v in levels],
             "supported": bool(levels),
@@ -649,7 +660,7 @@ class DshAdapter(RuntimeAdapter):
             data["segments"].append(seg)
         seg = data["segments"][-1]
         if method in ("threads.models.update", "threads.thinking.update"):
-            model, effort = data.get("modelId"), data.get("effort")
+            model, effort = self.chosen(data)
             if method == "threads.models.update":
                 model, effort = p["modelId"], None
                 if model is not None and model not in self.models:
@@ -678,9 +689,10 @@ class DshAdapter(RuntimeAdapter):
                 "applied": True,
             }
         if method == "runs.create":
+            model, effort = self.chosen(data)
             if (p.get("attachmentIds") and not p.get("_attachmentSources")) or (
                 any(i["type"] == "image" for i in p.get("attachments", []))
-                and (data.get("modelId") or self.default) not in self.vision
+                and (model or self.default) not in self.vision
             ):
                 raise APIError(
                     "UNSUPPORTED", "Model does not support those attachments"
@@ -727,8 +739,8 @@ class DshAdapter(RuntimeAdapter):
                             **self.args(row, seg),
                             "run": rid,
                             "message": p["message"],
-                            "modelId": data.get("modelId"),
-                            "effort": data.get("effort"),
+                            "modelId": model,
+                            "effort": effort,
                             "images": p.get("attachments", []),
                             "offered": offered,
                             **({"setupJob": p["_installationRun"]} if "_installationRun" in p else {}),
@@ -814,6 +826,9 @@ class DshAdapter(RuntimeAdapter):
                 r["snapshotTask"] = None
 
     async def event(self, f):
+        if f.get("event") == "models.updated":
+            self.set_models(checked_model(f["model"]))
+            return
         rid = f.get("run")
         if not (r := self.live.get(rid)):
             return

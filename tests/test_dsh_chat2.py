@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import unittest
+import unittest.mock
 import uuid
 from pathlib import Path
 
@@ -249,7 +250,8 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
                                     "test_large_workspace_image_delivery",
                                     "test_large_generated_image_delivery",
                                     "test_no_image_retry_after_unknown_outcome",
-                                    "test_initial_open_survives_lost_ack"):
+                                    "test_initial_open_survives_lost_ack",
+                                    "test_model_refresh_waits_for_work_and_keeps_history"):
             if not Path("/opt/unitag-dsh/agent_manage/dsh_installation.py").is_file():
                 self.skipTest("requires the pinned DSH Host package converter")
             config = json.loads(cfg.read_text())
@@ -507,6 +509,103 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
             messages = (await self.rpc(ws, "messages.list", threadId=thread["threadId"],
                                        segmentId=thread["currentSegmentId"]))["items"]
             self.assertEqual(messages[-1]["content"][0]["text"], "hello world")
+
+    def store_models(self, policy, default, *others):
+        config = json.loads(policy.read_text())
+        config["model"] = {**{k: config["model"][k] for k in ("api", "baseUrl")}, "id": default,
+                           "contextWindow": 400000,
+                           "alternatives": [{"id": o, "contextWindow": 400000} for o in others]}
+        policy.write_text(json.dumps(config))
+
+    async def finished(self, ws, run, **p):
+        for _ in range(150):
+            value = await self.rpc(ws, "runs.get", runId=run["runId"], **p)
+            if value["status"] not in ("running", "cancel_requested"):
+                return value["status"]
+            await asyncio.sleep(.03)
+        self.fail("run did not finish")
+
+    async def test_model_refresh_waits_for_work_and_keeps_history(self):
+        from agent_manage.adapters.dsh.v0_2_2_rc1 import client
+
+        policy = self.root / "native" / "policy.json"
+        ws = await self.ws()
+        [t] = (await self.rpc(ws, "chat.sidebar"))["items"][0]["items"]
+        tid = t["threadId"]
+        await self.op(ws, "threads.models.update", threadId=tid, modelId="fixture-2")
+        await self.op(ws, "threads.thinking.update", threadId=tid, thinkingLevel="high")
+        run = await self.op(ws, "runs.create", threadId=tid, message="stay active",
+                            expectedCurrentSegmentId=t["currentSegmentId"])
+        native = self.service.adapter("one").client
+        first = native.proc
+        self.assertEqual(await native.refresh_model(), "current")
+        self.store_models(policy, "fixture-3", "fixture")
+        with unittest.mock.patch.object(client, "REFRESH_POLL", .05):
+            self.assertEqual(await native.refresh_model(), "busy")
+            await asyncio.sleep(.3)
+            self.assertIs(native.proc, first)
+            self.assertEqual((await self.rpc(ws, "runs.get", runId=run["runId"]))["status"], "running")
+            self.release.set()
+            self.assertEqual(await self.finished(ws, run), "completed")
+            await asyncio.wait_for(native.refresh_task, 20)
+        self.assertIsNot(native.proc, first)
+        # The withdrawn choice falls back to the new default instead of failing every message.
+        models = await self.rpc(ws, "threads.models.list", threadId=tid)
+        self.assertEqual((models["modelId"], models["usesDefault"]), ("fixture-3", True))
+        self.assertEqual([m["modelId"] for m in models["items"]], ["fixture-3", "fixture"])
+        self.assertIsNone((await self.rpc(ws, "threads.thinking.get", threadId=tid))["thinkingLevel"])
+        # Requests racing a replacement wait for the new worker.
+        self.store_models(policy, "fixture-4", "fixture")
+        state, page = await asyncio.gather(native.refresh_model(), self.rpc(
+            ws, "messages.list", threadId=tid, segmentId=t["currentSegmentId"]))
+        self.assertEqual((state, len(page["items"])), ("applied", 2))
+        run = await self.op(ws, "runs.create", threadId=tid, message="after refresh",
+                            expectedCurrentSegmentId=t["currentSegmentId"])
+        self.assertEqual(await self.finished(ws, run), "completed")
+        self.assertEqual(self.last_request["model"], "fixture-4")
+        self.assertIn("stay active", json.dumps(self.last_request["messages"]))
+        # A list the worker rejects leaves the previous one in service.
+        self.store_models(policy, "fixture", "bad", "bad")
+        self.assertEqual(await native.refresh_model(), "failed")
+        self.assertEqual(await native.refresh_model(), "current")
+        models = await self.rpc(ws, "threads.models.list", threadId=tid)
+        self.assertEqual(models["modelId"], "fixture-4")
+        run = await self.op(ws, "runs.create", threadId=tid, message="still here",
+                            expectedCurrentSegmentId=t["currentSegmentId"])
+        self.assertEqual(await self.finished(ws, run), "completed")
+
+    async def refresh_through_relay(self, ws, relay, root, tid):
+        """The command, the running relay and the shared Manager agree within one generation."""
+        from agent_manage.adapters.dsh.v0_2_2_rc1 import execution
+
+        sockets = root / "chat"
+        sockets.mkdir(mode=0o700)
+        (sockets / (self.binding + ".sock")).symlink_to(root / "r" / self.binding / "dsh.sock")
+        cli = execution.Local(False, root / "private-one")
+        cli.policy, cli.relays = root / "private-one/policy.json", sockets
+        route = json.loads(cli.policy.read_text())["model"]["baseUrl"]
+        payload = {"content": {"models": {"providers": {"p": {"api": "openai-completions", "baseUrl": route,
+                   "models": [{"id": "fixture"}, {"id": "fixture-9", "contextWindow": 400000}]}}}}}
+        pid = relay.native.proc.pid
+        with (unittest.mock.patch.object(execution, "shop_gateway", return_value=(unittest.mock.Mock(), "shop")),
+              unittest.mock.patch.object(execution, "fetch_catalog", return_value=payload)):
+            result = await asyncio.to_thread(cli.update_model_catalog)
+        self.assertEqual((result["applied"], result["added"], result["removed"]),
+                         ("now", ["fixture-9"], ["fixture-2"]))
+        self.assertNotEqual(relay.native.proc.pid, pid)
+        ids = ["fixture", "fixture-9"]
+        self.assertEqual([m["modelId"] for m in (await self.rpc(ws, "threads.models.list", threadId=tid))["items"]], ids)
+        await self.op(ws, "threads.models.update", threadId=tid, modelId="fixture-9")
+        # A new connection passes the generation check with the refreshed list.
+        await ws.close()
+        ws = await self.platform_ws()
+        self.assertEqual("hello", (await ws.receive_json(timeout=10))["type"])
+        self.assertEqual((await self.rpc(ws, "threads.models.list", threadId=tid))["modelId"], "fixture-9")
+        thread = await self.rpc(ws, "threads.get", threadId=tid)
+        run = await self.op(ws, "runs.create", threadId=tid, message="new model",
+                            expectedCurrentSegmentId=thread["currentSegmentId"])
+        self.assertEqual(await self.finished(ws, run), "completed")
+        self.assertEqual(self.last_request["model"], "fixture-9")
 
     async def test_initial_open_survives_lost_ack(self):
         from unittest.mock import patch
@@ -997,6 +1096,8 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
             (await self.rpc(c, "runs.get", runId=run["runId"]))["status"], "completed"
         )
         self.assertEqual(self.calls, 3)
+        if installed:
+            await self.refresh_through_relay(c, servers["one"], root, tid)
         await b.close()
         for _ in range(100):
             if pool.select("two", "c" * 64).sessions == 0 and not any(

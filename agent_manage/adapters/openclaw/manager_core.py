@@ -21,6 +21,7 @@ from ...settings import (
     DEFAULT_MODEL_ENV,
     IMAGE_QUALITY_CHOICES,
     MODEL_GATEWAYS,
+    PREFERRED_PRIMARY_MODEL_IDS,
     catalog_url_for_shop,
 )
 
@@ -65,15 +66,7 @@ class ManagerCore:
         MODEL_GATEWAYS[DEFAULT_MODEL_ENV]["catalog_url"],
         DEFAULT_AI_SHOP,
     )
-    PREFERRED_PRIMARY_MODEL_IDS = (
-        "deepseek-v4-flash",
-        "deepseek-v4-pro",
-        "gpt-5.4",
-        "gpt-5.3-codex",
-        "gpt-5.4-nano",
-        "gpt-5.4-mini",
-        "gpt-5-nano",
-    )
+    PREFERRED_PRIMARY_MODEL_IDS = PREFERRED_PRIMARY_MODEL_IDS
     OPENCLAW_PROVIDER_CONFIG_KEYS = ("baseUrl", "api", "apiKey", "models")
     OPENCLAW_MODEL_DEFINITION_KEYS = (
         "id",

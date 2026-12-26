@@ -97,5 +97,7 @@ export function registerShell(ctx,defineTool,roots,{available=shellAvailable,val
       }else if(a.action!==undefined&&!["poll","log"].includes(a.action)) throw Error("Unknown process action");
       return view(j);
     });
-  return ()=>{for(const j of jobs.values()) stop(j,"cancelled");};
+  const close=()=>{for(const j of jobs.values()) stop(j,"cancelled");};
+  close.running=()=>[...jobs.values()].some(j=>!j.end);
+  return close;
 }

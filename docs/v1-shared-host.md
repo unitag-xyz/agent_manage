@@ -181,6 +181,21 @@ outside every public document root. Verify that the Agent tool namespace can
 read it, including sandbox mounts where applicable. Use a separate volume
 for each runtime and binding generation.
 
+The runtime mount must be nested in its state mount. Docker then creates the
+mountpoint `<mountRoot>/config/chat2-attachments` when the container starts.
+Manager offers uploads only when it exists, so a container created without the
+volume keeps its existing Chat and is never offered an upload its Agent cannot
+read. Mounts cannot be added to an existing container; recreate it to enable
+uploads. Remove a stale mountpoint when recreating a container without the volume.
+
+Set the flag from the container's inspected mounts, not from a Host-wide switch.
+If `attachmentUploads` or `attachmentInlineFiles` is turned on while a container
+is in use, its connections continue unchanged; the flag applies after the
+container is replaced, its configuration pin rotates, or Manager restarts.
+Turning a flag off applies immediately and Chat clients reconnect. A running
+Manager without this behaviour rejects both changes with `RUNTIME_MISMATCH`,
+so upgrade Manager before any publisher writes these flags.
+
 ## Chat2 native WebSocket attachments
 
 Set `"attachmentInlineFiles": true` in the trusted binding or single-container

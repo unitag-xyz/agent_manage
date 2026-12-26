@@ -18,10 +18,14 @@ BATCH = re.compile(r"(?:\.pending-)?" + BATCH_NAME)
 
 
 class OpenClawUploadDelivery:
-    def __init__(self, directory):
-        self.directory = directory
+    def __init__(self, directory, mountpoint):
+        self.directory, self.mountpoint = directory, mountpoint
 
     def open_root(self):
+        # Docker creates this directory in the runtime's state when it starts a container
+        # with the volume. Without it the Agent could never read a delivered file.
+        if not stat.S_ISDIR(self.mountpoint.lstat().st_mode):
+            raise OSError("The runtime does not mount the attachment volume")
         # Only deployment-owned ancestors may name this directory. The runtime
         # receives this volume read-only and cannot create links here.
         for parent in reversed(self.directory.parents):

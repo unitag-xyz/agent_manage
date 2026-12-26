@@ -71,6 +71,8 @@ class Relay:
         ))
 
     async def event(self, frame):
+        if frame.get("event") == "models.updated":
+            self.manifest["model"] = frame["model"]
         w = self.writer
         if w and not w.is_closing():
             try:
@@ -103,6 +105,10 @@ class Relay:
             if uid != self.peer_uid:
                 return
             hello = json.loads(await asyncio.wait_for(r.readline(), 4))
+            if hello == {"mode": "models.refresh", "generation": self.generation}:
+                w.write(encode({"state": await self.native.refresh_model()}))
+                await w.drain()
+                return
             if hello not in (
                 {"mode": m, "runtime": self.runtime, "generation": self.generation}
                 for m in ("probe", "connect")

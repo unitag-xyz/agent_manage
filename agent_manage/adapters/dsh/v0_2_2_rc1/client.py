@@ -11,6 +11,7 @@ from ....core.errors import APIError
 from .catalog import discover_names, discover_policy, shop_gateway
 
 NAMES_TTL, NAMES_RETRY, NAMES_WAIT = 3600, 60, 3
+REFRESH_POLL, REFRESH_DRAIN = 2, 5
 
 
 def image_policy(config):
@@ -43,13 +44,105 @@ class Native:
         self.serial = 0
         self.instance_shell = instance_shell
         self.names, self.names_task, self.names_expiry = {}, None, 0
+        self.open_gate = asyncio.Event()
+        self.open_gate.set()
+        self.refresh_lock = asyncio.Lock()
+        self.refresh_task = self.policy_stamp = None
+        self.replacing = False
 
     @property
     def failed(self):
         """The worker exited; it is never restarted implicitly because a run's outcome may be unknown."""
-        return self.proc is not None and self.reader is not None and self.reader.done()
+        return (not self.replacing and self.proc is not None
+                and self.reader is not None and self.reader.done())
 
     async def start(self):
+        await self.open_gate.wait()
+        await self.launch()
+        self.watch_model()
+
+    def changed_model(self):
+        """Return (stamp, model) when update-model has stored a different list for the same route."""
+        if self.config.get("installedRoster") is not True:
+            return None
+        try:
+            info = self.ctx.config_path.lstat()
+            stamp = info.st_ino, info.st_mtime_ns
+            if stamp == self.policy_stamp:
+                return None
+            stored = json.loads(self.ctx.config_path.read_text(encoding="utf-8"))
+            model, current = stored["model"], self.config["model"]
+            if (model != current and stored["key"] == self.config["key"]
+                    and all(model[k] == current[k] for k in ("baseUrl", "api"))):
+                return stamp, model
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        self.policy_stamp = stamp
+        return None
+
+    def watch_model(self):
+        if (self.refresh_task is None or self.refresh_task.done()) and self.changed_model():
+            self.refresh_task = asyncio.create_task(self.refresh_when_idle())
+
+    async def refresh_when_idle(self):
+        while await self.replace_model() == "busy":
+            await asyncio.sleep(REFRESH_POLL)
+
+    async def refresh_model(self):
+        """Apply a stored model list now, or as soon as the worker is idle."""
+        state = await self.replace_model()
+        if state == "busy":
+            self.watch_model()
+        return state
+
+    async def replace_model(self):
+        from ..relay_link import public_model
+
+        async with self.refresh_lock:
+            found = self.changed_model()
+            if found is None:
+                return "current"
+            try:
+                if self.failed:
+                    return "exited"
+                if self.proc is not None and not await self.idle():
+                    return "busy"
+                # Hold new requests, let accepted ones finish, then look again.
+                self.open_gate.clear()
+                deadline = time.monotonic() + REFRESH_DRAIN
+                while self.pending or self.start_lock.locked():
+                    if time.monotonic() > deadline:
+                        return "busy"
+                    await asyncio.sleep(0.02)
+                if self.proc is not None and not await self.idle():
+                    return "busy"
+                previous = self.config["model"]
+                self.policy_stamp, self.config["model"] = found
+                if self.proc is not None:
+                    self.replacing = True
+                    try:
+                        await self.stop()
+                    finally:
+                        self.replacing = False
+                    try:
+                        await self.launch(recover=False)
+                    except (APIError, OSError):
+                        self.config["model"] = previous
+                        await self.launch(recover=False)
+                        return "failed"
+            except (APIError, OSError):
+                return "failed"
+            finally:
+                self.open_gate.set()
+            self.names_expiry = 0
+            self.refresh_names()
+            await self.event({"event": "models.updated", "model": public_model(self.config["model"])})
+            return "applied"
+
+    async def idle(self):
+        return (await self.request("idle", {}))["idle"] is True
+
+    async def launch(self, *, recover=True):
         async with self.start_lock:
             if self.proc is not None:
                 if self.failed:
@@ -62,7 +155,8 @@ class Native:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 # A previous Manager crash may have left an unconsumed private transfer.
-                for old in root.glob(".unitag-upload-*"):
+                # A planned replacement keeps transfers that are still being received.
+                for old in root.glob(".unitag-upload-*") if recover else ():
                     if re.fullmatch(r"\.unitag-upload-[a-f0-9]{32}", old.name):
                         old.unlink(missing_ok=True)
                 env = {
@@ -105,14 +199,14 @@ class Native:
             self.reader = asyncio.create_task(self.read())
             try:
                 route = image_policy(self.config)
-                await self.exchange(
+                await self.request(
                     "boot", {"agents": self.config["agents"], "model": await boot_model(self.config, route),
                              "key": self.config["key"],
                              "installedRoster": self.config.get("installedRoster") is True,
                              "publicBaseUrl": self.config.get("publicBaseUrl"), "imagePolicy":route}
                 )
             except BaseException:
-                await self.close()
+                await self.stop()
                 raise
             self.refresh_names()
 
@@ -174,9 +268,16 @@ class Native:
                     future.set_exception(
                         APIError("DISPATCH_UNKNOWN", "Lost native DSH connection")
                     )
-            self.lost()
+            if not self.replacing:
+                self.lost()
 
     async def exchange(self, method, params):
+        await self.open_gate.wait()
+        return await self.request(method, params)
+
+    async def request(self, method, params):
+        if self.proc is None:
+            raise APIError("NOT_READY", "The DSH runtime is not running")
         self.serial += 1
         seq = self.serial
         f = self.pending[seq] = asyncio.get_running_loop().create_future()
@@ -194,6 +295,13 @@ class Native:
             self.pending.pop(seq, None)
 
     async def close(self):
+        if self.refresh_task:
+            self.refresh_task.cancel()
+            await asyncio.gather(self.refresh_task, return_exceptions=True)
+            self.refresh_task = None
+        await self.stop()
+
+    async def stop(self):
         if self.names_task:
             self.names_task.cancel()
             await asyncio.gather(self.names_task, return_exceptions=True)

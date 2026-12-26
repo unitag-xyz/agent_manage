@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,14 +20,16 @@ from ....file_io import write_private_json
 from ....homepage import initialize_homepage
 from ....skill_installation import SkillInstallerMixin
 from .roster import installed_agents
-from .catalog import discover_names, discover_policy, display_names
+from .catalog import (discover_names, discover_policy, display_names, fetch_catalog, refresh_policy,
+                      shop_gateway)
 from ....settings import MODEL_GATEWAY_CONFIGS, normalize_image_quality, normalize_public_base_url
 
 ROOT = Path("/var/lib/unitag-dsh")
+RELAYS = Path("/tmp/unitag-chat2")  # scripts/dsh_chat_link.py
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}\Z")
 OPS = frozenset(("create_instance", "configure_instance", "activate_instance", "add_agent",
                  "reinstall_agent", "list_agents", "check_server_status", "get_current_model",
-                 "get_supported_models", "add_agents", "refresh_agent", "add_skill"))
+                 "get_supported_models", "update_model_catalog", "add_agents", "refresh_agent", "add_skill"))
 
 
 def identifier(value):
@@ -48,11 +51,43 @@ def rpc(method):
     return reply["result"]
 
 
+def refresh_running_chat(directory):
+    """Ask this container's Chat relays to use the stored model list."""
+
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        return set()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        raise APIError("FORBIDDEN", "Expected a private DSH relay directory")
+    states = set()
+    for path in directory.glob("*.sock"):
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(60)
+            try:
+                client.connect(str(path))
+            except (FileNotFoundError, ConnectionRefusedError):
+                continue  # Left by an earlier container generation.
+            line = b""
+            try:
+                client.sendall(json.dumps({"mode": "models.refresh", "generation": path.stem}).encode() + b"\n")
+                with client.makefile("rb") as stream:
+                    line = stream.readline(4096)
+            except TimeoutError:
+                states.add("busy")
+                continue
+            except ConnectionError:
+                pass
+        # A relay started by an older release closes the connection without a reply.
+        states.add(json.loads(line)["state"] if line else "exited")
+    return states
+
+
 class Local(SkillInstallerMixin):
     restart_required = False
 
     def __init__(self, dry_run, root=ROOT):
-        self.dry_run, self.root = dry_run, root
+        self.dry_run, self.root, self.relays = dry_run, root, RELAYS
         self.policy = root / "chat2.json"
         self.config_path = self.policy
         self.runner = SimpleNamespace(dry_run=dry_run, log=logging.getLogger(__name__).debug)
@@ -244,6 +279,34 @@ class Local(SkillInstallerMixin):
             raise APIError("NOT_READY", "DSH instance model is not configured")
         model = json.loads(self.policy.read_text())["model"]["id"]
         return {"ok": True, "current_model": model, "configured_default_model": model}
+
+    def update_model_catalog(self):
+        with self._locked():
+            before = self.get_current_model()["current_model"]
+            settings = json.loads(self.policy.read_text())
+            old = settings["model"]
+            bound = shop_gateway(old["baseUrl"])
+            if bound is None:
+                raise APIError("UNSUPPORTED", "The configured DSH model route has no shop catalog")
+            model = refresh_policy(old, fetch_catalog(bound[0].model_catalog_url(bound[1])))
+            if model is None:
+                raise APIError("NOT_READY", "The shop model catalog is unavailable or empty; models are unchanged")
+            previous, ids = ([m["id"] for m in (x, *x.get("alternatives", []))] for x in (old, model))
+            result = {"ok": True, "current_model_before": before, "current_model_after": model["id"],
+                      "supported_model_refs": ids, "added": sorted(set(ids) - set(previous)),
+                      "removed": sorted(set(previous) - set(ids)), "changed": model != old}
+            if self.dry_run:
+                return {**result, "dry_run": True}
+            if model != old:
+                write_private_json(self.policy, {**settings, "model": model})
+            states = refresh_running_chat(self.relays)
+            if "failed" in states:
+                if model != old:
+                    write_private_json(self.policy, settings)
+                raise APIError("DSH_MODEL_REFRESH_FAILED", "Chat could not load the new models; the previous list is kept")
+            applied = ("restart_required" if "exited" in states else "when_idle" if "busy" in states
+                       else "now" if states else "next_use")
+            return {**result, "applied": applied, "restart_required": applied == "restart_required"}
 
     def get_supported_models(self):
         result = self.get_current_model()

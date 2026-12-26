@@ -176,6 +176,7 @@ class ModelNamesTest(unittest.IsolatedAsyncioTestCase):
 
         adapter = SimpleNamespace(default="flash", models={"flash":[],"raw":[]},
                                   client=SimpleNamespace(model_names=AsyncMock(return_value={"flash":"Flash V4"})))
+        adapter.chosen = lambda data: DshAdapter.chosen(adapter, data)
         result = await DshAdapter.selection(adapter, {"id":"t","data":{}}, "threads.models.list")
         self.assertEqual(result["modelId"], "flash")
         self.assertEqual([(i["modelId"], i["name"]) for i in result["items"]], [("flash","Flash V4"),("raw","raw")])

@@ -392,8 +392,15 @@ function row(e, omit, session) {
       : null,
   };
 }
+// Anything a planned restart would interrupt, including background commands.
+function idle() {
+  return active.size === 0 && !closeShell?.running() &&
+    [...sessions].every(([id, { handle }]) => handle.agent.status === "idle" &&
+      ctx.jobs.list(id).every((job) => job.finishedAt != null));
+}
 async function dispatch(method, p) {
   if (method === "boot") return boot(p);
+  if (method === "idle") return { idle: idle() };
   if (method === "roster.update" && installedRoster) {
     await registerPresets(p.agents);
     return {};

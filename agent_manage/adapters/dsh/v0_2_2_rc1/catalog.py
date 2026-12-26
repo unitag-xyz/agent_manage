@@ -7,7 +7,7 @@ from http.client import HTTPException
 from urllib.parse import quote, unquote
 from urllib.request import Request, urlopen
 
-from ....settings import MODEL_GATEWAY_CONFIGS
+from ....settings import MODEL_GATEWAY_CONFIGS, PREFERRED_PRIMARY_MODEL_IDS
 
 # Same 512-model budget as OpenClaw Chat2, counting the default; model.mjs enforces it.
 MAX_ALTERNATIVES = 511
@@ -98,6 +98,40 @@ def catalog_policy(primary, payload, *, windows_only=False):
     elif primary.get("alternatives"):
         policy["alternatives"] = [enrich(m) for m in primary["alternatives"]]
     return policy
+
+
+def preferred_model(published):
+    """Choose a replacement default in OpenClaw's preference order."""
+
+    ordered = sorted(published)
+    for wanted in PREFERRED_PRIMARY_MODEL_IDS:
+        if wanted in published:
+            return wanted
+        for key in ordered:
+            if key.rsplit("/", 1)[-1] == wanted:
+                return key
+    return ordered[0]
+
+
+def refresh_policy(current, payload):
+    """Rebuild an installed policy from the shop's rows; None when it publishes no chat model.
+
+    The route is kept. Details the catalog does not publish stay as configured."""
+
+    published = {key for key, _, exact in chat_rows(current, payload) if exact}
+    if not published:
+        return None
+    known = {m["id"]: m for m in (current, *current.get("alternatives", []))}
+
+    def merge(model):
+        old = known.get(model["id"], {})
+        return {**{k: old[k] for k in ("contextWindow", "reasoningEfforts", "vision") if k in old}, **model}
+
+    default = current["id"] if current["id"] in published else preferred_model(published)
+    policy = catalog_policy({**{k: current[k] for k in ("baseUrl", "api", "maxTokens") if k in current},
+                             "id": default}, payload)
+    alternatives = [merge(m) for m in policy.pop("alternatives", [])]
+    return {**merge(policy), **({"alternatives": alternatives} if alternatives else {})}
 
 
 def catalog_names(primary, payload):

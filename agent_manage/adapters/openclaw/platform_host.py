@@ -2,16 +2,26 @@
 
 import asyncio
 import json
+import logging
 import re
 import stat
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 from .host_binding import native_path, valid_pin
 from .upload_delivery import OpenClawUploadDelivery
+from .upload_message import NATIVE_ROOT
 from .version import config_reader, implementation
 from ...core.errors import APIError
 from ...path_io import read_without_links
+
+
+LOG = logging.getLogger("agent_manage.api")
+ATTACHMENT_FLAGS = ("attachmentUploads", "attachmentInlineFiles")
+
+
+def without(profile, fields):
+    return {k: v for k, v in profile.items() if k not in fields}
 
 
 class OpenClawPlatformHost:
@@ -21,10 +31,17 @@ class OpenClawPlatformHost:
     shared_optional_profile_fields = {"attachmentUploads", "attachmentInlineFiles", "configRevisionPin"}
 
     @staticmethod
+    def defers_profile_change(old, new):
+        """Turning an attachment transport on never disturbs the connections already in use."""
+        return (all(new.get(k, False) == old.get(k, False) or new.get(k) is True for k in ATTACHMENT_FLAGS)
+                and without(old, ATTACHMENT_FLAGS) == without(new, ATTACHMENT_FLAGS))
+
+    @staticmethod
     def allows_profile_refresh(old, new):
         field = "configRevisionPin"
-        return (valid_pin(old.get(field)) and valid_pin(new.get(field))
-                and {k: v for k, v in old.items() if k != field} == {k: v for k, v in new.items() if k != field})
+        return ((old.get(field) == new.get(field) or valid_pin(old.get(field)) and valid_pin(new.get(field)))
+                and all(type(new.get(k, False)) is bool for k in ATTACHMENT_FLAGS)
+                and without(old, (field, *ATTACHMENT_FLAGS)) == without(new, (field, *ATTACHMENT_FLAGS)))
 
     @staticmethod
     def shared_profile(profile, relay_root):
@@ -38,7 +55,8 @@ class OpenClawPlatformHost:
         self.inline_files = profile.get("attachmentInlineFiles", False)
         if type(self.http_uploads) is not bool or type(self.inline_files) is not bool:
             raise ValueError("Attachment transport flags must be booleans")
-        self.upload_delivery = OpenClawUploadDelivery(mount / "attachments") if self.http_uploads else None
+        self.upload_delivery = (OpenClawUploadDelivery(
+            mount / "attachments", self.config_path().parent / PurePosixPath(NATIVE_ROOT).name) if self.http_uploads else None)
         self.origin_domain = profile.get("gatewayOriginDomain")
         if ("gatewayOrigin" in profile) == ("gatewayOriginDomain" in profile):
             raise ValueError("Configure exactly one native Gateway Origin source")
@@ -162,6 +180,8 @@ class OpenClawPlatformHost:
         adapter.gateway.paused = idle
         adapter.upload_delivery = self.upload_delivery
         adapter.http_attachment_uploads = self.http_uploads
+        if self.http_uploads and not self.upload_delivery.available():
+            LOG.warning("Chat uploads stay hidden for %s: its attachment volume is not ready", self.instance)
         adapter.inline_attachment_files = self.inline_files
 
     async def verify_grant(self, grant):
