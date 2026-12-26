@@ -5,7 +5,6 @@ import json
 import shutil
 import os
 import stat
-import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -731,8 +730,6 @@ class RefreshManagementTest(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("AGENT_MANAGE_TEST_OPENCLAW_BIN"), "Set the server-target OpenClaw executable to run integration validation")
     def test_refreshed_config_validates_with_server_target_openclaw(self):
         binary = os.environ["AGENT_MANAGE_TEST_OPENCLAW_BIN"]
-        version = subprocess.run([binary, "--version"], text=True, capture_output=True, timeout=30, check=True)
-        self.assertIn("2026.7.1-2", version.stdout)
         config = {"agents": self.config["agents"], "models": self.config["models"]}
         for provider in config["models"]["providers"].values():
             provider["apiKey"] = "test-only-unused-key"

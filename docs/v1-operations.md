@@ -94,11 +94,12 @@ Provider 凭据和租约数据库作为私密数据处理；公开分享导出�
 ## 测试与发布门槛
 
 所有旧测试保持，新增文件验证环境隔离、进程锁、并发更新、写前日志、媒体读取预算、HTTP/WSS、鉴权变更和幂等。
+`AGENT_MANAGE_TEST_OPENCLAW_BIN` 可指向任一 July 家族版本，测试自动读取其版本号。
 标准库测试不强依赖 aiohttp；安装 server extra 后必须同时跑新服务测试。
 
 ```bash
 python -m unittest discover -s tests
-AGENT_MANAGE_TEST_OPENCLAW_BIN=/absolute/path/openclaw-2026.7.1-2/openclaw.mjs \
+AGENT_MANAGE_TEST_OPENCLAW_BIN=/absolute/path/openclaw/openclaw.mjs \
   python -m unittest discover -s tests
 ```
 

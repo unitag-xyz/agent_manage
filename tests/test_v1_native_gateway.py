@@ -15,6 +15,7 @@ try:
     from aiohttp import web
     from aiohttp.test_utils import TestServer
     from agent_manage.adapters.openclaw.gateway import Gateway
+    from agent_manage.adapters.openclaw.version import detect_version
     SERVER_AVAILABLE = True
 except ModuleNotFoundError:
     SERVER_AVAILABLE = False
@@ -93,7 +94,8 @@ class NativeGatewayTest(unittest.IsolatedAsyncioTestCase):
             async def event(frame):
                 events.append(frame)
             gateway = Gateway(f"ws://127.0.0.1:{port}", config_path, root / "manager/device.key", event,
-                expected_version=os.environ.get("AGENT_MANAGE_TEST_OPENCLAW_VERSION", "2026.7.1-2"))
+                expected_version=os.environ.get("AGENT_MANAGE_TEST_OPENCLAW_VERSION")
+                or detect_version(os.environ["AGENT_MANAGE_TEST_OPENCLAW_BIN"]))
             async def ignore_sender_event(frame):
                 pass
             sender = Gateway(gateway.url, config_path, root / "manager/sender.key", ignore_sender_event,

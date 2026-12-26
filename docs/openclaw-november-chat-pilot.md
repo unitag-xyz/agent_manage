@@ -47,12 +47,13 @@ for trusted provisioning of an already running customer instance.
 ## Local verification
 
 On Linux or WSL with the server extra installed, set
-`AGENT_MANAGE_TEST_OPENCLAW_BIN` to the installed `2026.7.1-2` entry point and
+`AGENT_MANAGE_TEST_OPENCLAW_BIN` to an installed July entry point (its version is
+detected) and
 `AGENT_MANAGE_TEST_OPENCLAW_NOVEMBER_BIN` to `2026.11.11`. Use a Node release
 that satisfies both packages. To run other registered boundaries, point both
-executables to those packages and set the corresponding
-`AGENT_MANAGE_TEST_OPENCLAW_VERSION` and
-`AGENT_MANAGE_TEST_OPENCLAW_NOVEMBER_VERSION`. Run:
+executables to those packages and set
+`AGENT_MANAGE_TEST_OPENCLAW_NOVEMBER_VERSION` for the November one.
+`AGENT_MANAGE_TEST_OPENCLAW_VERSION` overrides the detected July version. Run:
 
 ```sh
 python -m unittest discover -s tests -p test_openclaw_november.py -v

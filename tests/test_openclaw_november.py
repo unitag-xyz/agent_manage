@@ -13,7 +13,7 @@ from contextlib import AsyncExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_manage.adapters.openclaw.version import implementation
+from agent_manage.adapters.openclaw.version import detect_version, implementation
 
 
 class VersionTest(unittest.TestCase):
@@ -80,7 +80,8 @@ class DualGatewayTest(unittest.IsolatedAsyncioTestCase):
             root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
             registrations, models, processes = [], {}, {}
             for runtime, version, variable in (
-                ("july", os.environ.get("AGENT_MANAGE_TEST_OPENCLAW_VERSION", "2026.7.1-2"),
+                ("july", os.environ.get("AGENT_MANAGE_TEST_OPENCLAW_VERSION")
+                 or detect_version(os.environ["AGENT_MANAGE_TEST_OPENCLAW_BIN"]),
                  "AGENT_MANAGE_TEST_OPENCLAW_BIN"),
                 ("november", os.environ.get("AGENT_MANAGE_TEST_OPENCLAW_NOVEMBER_VERSION", "2026.11.11"),
                  "AGENT_MANAGE_TEST_OPENCLAW_NOVEMBER_BIN"),
