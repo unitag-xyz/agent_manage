@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- DSH Chat2 and the `models` command now show each model's published catalog name
+  instead of its ID, including for existing shop installations. Models that share a
+  name also show their ID. IDs are still used for selection and shown when no name
+  is available.
+- New DSH installations on the global gateway discover the shop's chat models again
+  when its catalog lists the equivalent `api.unitag.xyz` address. Requests and
+  credentials still use the configured gateway. Existing installations recover missing
+  context windows on worker restart, but keep their current model list.
+- DSH accepts up to 512 chat models per instance, matching OpenClaw Chat2, instead of
+  64. An instance installed with more than 64 models cannot start its DSH worker on
+  1.0.034 or earlier; reduce its private model list before rolling back.
+
 ## 1.0.034 - 2026-12-11
 
 - DSH Chat2 now projects successful image and file deliveries as assistant

@@ -138,6 +138,13 @@ class RelayClient:
         await self.start()
         return await self.exchange("installed.catalog", {})
 
+    async def model_names(self):
+        try:
+            return await self.exchange("model.names", {})
+        except APIError:
+            # An older instance relay has no such method; model ids remain usable.
+            return {}
+
     async def read(self, r, w):
         try:
             while line := await r.readline():

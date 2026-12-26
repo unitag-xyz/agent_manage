@@ -23,6 +23,13 @@ models or redirect credentials. If the limit is missing, invalid or ambiguous, t
 worker uses 32,768 tokens for that model only. On worker startup, an installed legacy
 profile without limits can resolve them without replacing the profile or chat history.
 The context window is separate from the per-call output budget.
+On the global gateway, `api.unitag.xyz` rows for the same shop are the shop's own rows;
+requests and credentials still use the configured `api.dola.io` route.
+
+`threads.models.list` and `models` show the catalog's published names. The instance side
+reads them without a credential, caches them in memory and never writes them to the
+profile. Models sharing a name also show their ID; an unavailable or conflicting name,
+or an older instance relay, falls back to the ID. Selection always uses `modelId`.
 
 On a DSH Host the signed order command names are unchanged. DockerManager selects
 the engine using the stored runtime template, stages the managed ZIP, and passes its

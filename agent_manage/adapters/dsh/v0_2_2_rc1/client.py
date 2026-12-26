@@ -4,10 +4,13 @@ import asyncio
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 from ....core.errors import APIError
-from .catalog import discover_policy, shop_gateway
+from .catalog import discover_names, discover_policy, shop_gateway
+
+NAMES_TTL, NAMES_RETRY, NAMES_WAIT = 3600, 60, 3
 
 
 def image_policy(config):
@@ -39,6 +42,7 @@ class Native:
         self.pending = {}
         self.serial = 0
         self.instance_shell = instance_shell
+        self.names, self.names_task, self.names_expiry = {}, None, 0
 
     async def start(self):
         async with self.start_lock:
@@ -105,6 +109,25 @@ class Native:
             except BaseException:
                 await self.close()
                 raise
+            self.refresh_names()
+
+    def refresh_names(self):
+        if self.names_task and (not self.names_task.done() or time.monotonic() < self.names_expiry):
+            return
+        if shop_gateway(self.config["model"].get("baseUrl")):
+            self.names_task = asyncio.create_task(self.load_names())
+
+    async def load_names(self):
+        found = await asyncio.to_thread(discover_names, self.config["model"])
+        self.names = found or self.names
+        self.names_expiry = time.monotonic() + (NAMES_TTL if found else NAMES_RETRY)
+
+    async def model_names(self):
+        """Published names are presentation only: never persisted, and stale or absent is fine."""
+        self.refresh_names()
+        if self.names_task and not self.names:
+            await asyncio.wait({self.names_task}, timeout=NAMES_WAIT)
+        return self.names
 
     async def installed_catalog(self):
         from .roster import installed_agents
@@ -166,6 +189,10 @@ class Native:
             self.pending.pop(seq, None)
 
     async def close(self):
+        if self.names_task:
+            self.names_task.cancel()
+            await asyncio.gather(self.names_task, return_exceptions=True)
+            self.names_task = None
         if self.proc is not None:
             self.proc.stdin.close()
             try:

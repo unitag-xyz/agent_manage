@@ -19,7 +19,7 @@ from ....file_io import write_private_json
 from ....homepage import initialize_homepage
 from ....skill_installation import SkillInstallerMixin
 from .roster import installed_agents
-from .catalog import discover_policy
+from .catalog import discover_names, discover_policy, display_names
 from ....settings import MODEL_GATEWAY_CONFIGS, normalize_image_quality, normalize_public_base_url
 
 ROOT = Path("/var/lib/unitag-dsh")
@@ -249,4 +249,6 @@ class Local(SkillInstallerMixin):
         result = self.get_current_model()
         model = json.loads(self.policy.read_text())["model"]
         ids = [x["id"] for x in (model, *model.get("alternatives", []))]
-        return {**result, "supported_model_refs": ids, "models": [{"id": i, "model_ref": i} for i in ids]}
+        return {**result, "supported_model_refs": ids, "models": [
+            {"id": i, "model_ref": i, "name": name}
+            for i, name in display_names(ids, discover_names(model)).items()]}

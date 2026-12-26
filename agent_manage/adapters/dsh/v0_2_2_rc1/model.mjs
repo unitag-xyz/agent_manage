@@ -102,7 +102,7 @@ export function validateModel(value) {
     ...(value.alternatives ?? []),
   ];
   if (
-    options.length > 64 ||
+    options.length > 512 ||
     new Set(options.map((o) => o.id)).size !== options.length
   )
     throw Error("Invalid model catalog");

@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 from agent_manage.adapters.dsh.platform_host import DshPlatformHost
 from agent_manage.core.errors import APIError
 
-from agent_manage.adapters.dsh.v0_2_2_rc1.catalog import catalog_policy, discover_policy
+from agent_manage.adapters.dsh.v0_2_2_rc1.catalog import catalog_names, catalog_policy, discover_policy, display_names
 
 
 class CatalogPolicyTest(unittest.TestCase):
@@ -31,6 +31,38 @@ class CatalogPolicyTest(unittest.TestCase):
             self.assertNotIn("contextWindow",legacy)
             provider["baseUrl"] = "https://elsewhere.invalid/aigateway/v1"
             self.assertEqual(lookup(primary),primary)
+
+    def test_global_shop_alias_supplies_models_without_changing_the_credential_route(self):
+        def catalog(url, ids):
+            return {"content":{"models":{"providers":{"p":{"api":"openai-completions","baseUrl":url,
+                "models":[{"id":i,"name":i.upper(),"contextWindow":400000} for i in ids]}}}}}
+        alias = "https://api.unitag.xyz/aigateway/%s/v1"
+        primary = dict(id="flash", api="openai-completions", baseUrl="https://api.dola.io/aigateway/shop/v1")
+        policy = catalog_policy(primary, catalog(alias % "shop", ["flash","other"]))
+        self.assertEqual(policy, {**primary, "contextWindow":400000, "alternatives":[{"id":"other","contextWindow":400000}]})
+        self.assertNotIn("unitag.xyz", json.dumps(policy))
+        # Another shop, or the alias seen from another environment, is still a foreign route.
+        self.assertEqual(primary, catalog_policy(primary, catalog(alias % "elsewhere", ["flash","other"])))
+        test = {**primary, "baseUrl":"https://unitag.dola.fi/aigateway/shop/v1"}
+        self.assertEqual(test, catalog_policy(test, catalog(alias % "shop", ["flash","other"])))
+
+    def test_names_come_from_the_shop_and_conflicts_stay_unknown(self):
+        base = "https://unitag.dola.fi/aigateway"
+        primary = dict(id="flash", api="openai-completions", baseUrl=base + "/shop/v1")
+        def provider(url, rows):
+            return {"api":primary["api"],"baseUrl":url,"models":[{"id":i,"name":n} for i, n in rows]}
+        payload = {"content":{"models":{"providers":{
+            "shop":provider(base + "/shop/v1", [("flash"," Flash  V4 "),("amb","A"),("amb","B"),("blank"," "),("bad",7)]),
+            "wide":provider(base + "/v1", [("flash","Old Flash"),("wide","Wide")]),
+            "foreign":provider("https://elsewhere.invalid/v1", [("foreign","Foreign")])}}}}
+        self.assertEqual(catalog_names(primary, payload), {"flash":"Flash V4","wide":"Wide"})
+        for broken in (None, [], {"typeCode":1003, **payload}):
+            self.assertEqual(catalog_names(primary, broken), {})
+
+    def test_only_shared_or_missing_names_expose_the_id(self):
+        names = {"gpt":"GPT","dolaio/gpt":"GPT","flash":"Flash"}
+        self.assertEqual(display_names(["gpt","dolaio/gpt","flash","raw"], names),
+                         {"gpt":"GPT (gpt)","dolaio/gpt":"GPT (dolaio/gpt)","flash":"Flash","raw":"raw"})
 
     def test_windows_are_validated_per_model_with_conflicts_left_unknown(self):
         primary = dict(id="flash", api="openai-completions", baseUrl="https://example.org/v1")
@@ -69,10 +101,10 @@ class CatalogPolicyTest(unittest.TestCase):
     def test_budget_duplicate_and_non_chat_filter(self):
         primary = dict(id="main", baseUrl="https://example.org/v1", api="openai-completions")
         rows = [{"id":"dup", "input":["image"]}, {"id":"dup", "input":["text"]},
-                {"id":"gpt-image-2"}] + [{"id":f"z{i:02d}"} for i in range(70)]
+                {"id":"gpt-image-2"}] + [{"id":f"z{i:03d}"} for i in range(520)]
         payload = {"content":{"models":{"providers":{"shop":{**primary, "models":rows}}}}}
         self.assertEqual([m["id"] for m in catalog_policy(primary,payload)["alternatives"]],
-                         [f"z{i:02d}" for i in range(63)])
+                         [f"z{i:03d}" for i in range(511)])
         self.assertEqual(primary,catalog_policy(primary,{**payload, "typeCode":1003}))
 
     def test_public_lookup_requires_no_key_and_fails_soft_on_network_errors(self):
@@ -104,6 +136,49 @@ class LegacyBootWindowTest(unittest.IsolatedAsyncioTestCase):
             self.assertIs(await boot_model({**cfg,"model":expected}, route), expected)
             self.assertEqual(discover.call_count, 1)
         self.assertNotIn("contextWindow", cfg["model"])
+
+
+class ModelNamesTest(unittest.IsolatedAsyncioTestCase):
+    def native(self, base="https://unitag.dola.fi/aigateway/shop/v1"):
+        from agent_manage.adapters.dsh.v0_2_2_rc1.client import Native
+
+        return Native(None, {"model":{"id":"flash","api":"openai-completions","baseUrl":base}}, None, None)
+
+    async def test_names_are_cached_and_survive_a_failed_refresh(self):
+        native = self.native()
+        with patch("agent_manage.adapters.dsh.v0_2_2_rc1.client.discover_names",
+                   side_effect=[{}, {"flash":"Flash"}, {}]) as fetch:
+            self.assertEqual(await native.model_names(), {})
+            self.assertEqual(await native.model_names(), {})
+            self.assertEqual(fetch.call_count, 1)
+            native.names_expiry = 0
+            self.assertEqual(await native.model_names(), {"flash":"Flash"})
+            native.names_expiry = 0
+            self.assertEqual(await native.model_names(), {"flash":"Flash"})
+            await native.names_task
+            self.assertEqual((fetch.call_count, native.names), (3, {"flash":"Flash"}))
+            await native.close()
+
+    async def test_manual_provider_never_queries_a_catalog(self):
+        with patch("agent_manage.adapters.dsh.v0_2_2_rc1.client.discover_names") as fetch:
+            self.assertEqual(await self.native("https://provider.example/v1").model_names(), {})
+            fetch.assert_not_called()
+
+    async def test_older_relay_falls_back_to_ids(self):
+        from agent_manage.adapters.dsh.relay_link import RelayClient
+
+        client = RelayClient(None, None, None)
+        client.exchange = AsyncMock(side_effect=APIError("UNSUPPORTED", "Unknown native method"))
+        self.assertEqual(await client.model_names(), {})
+
+    async def test_thread_model_list_uses_names_but_selects_by_id(self):
+        from agent_manage.adapters.dsh.v0_2_2_rc1.adapter import DshAdapter
+
+        adapter = SimpleNamespace(default="flash", models={"flash":[],"raw":[]},
+                                  client=SimpleNamespace(model_names=AsyncMock(return_value={"flash":"Flash V4"})))
+        result = await DshAdapter.selection(adapter, {"id":"t","data":{}}, "threads.models.list")
+        self.assertEqual(result["modelId"], "flash")
+        self.assertEqual([(i["modelId"], i["name"]) for i in result["items"]], [("flash","Flash V4"),("raw","raw")])
 
 
 class SidebarInstallationTest(unittest.TestCase):

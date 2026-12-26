@@ -2,11 +2,17 @@
 
 import json
 import re
+from collections import Counter
 from http.client import HTTPException
 from urllib.parse import quote, unquote
 from urllib.request import Request, urlopen
 
 from ....settings import MODEL_GATEWAY_CONFIGS
+
+# The global gateway publishes its catalog under a second host name for the same service.
+CATALOG_ORIGINS = {MODEL_GATEWAY_CONFIGS["global"].origin: ("https://api.unitag.xyz",)}
+# Same 512-model budget as OpenClaw Chat2, counting the default; model.mjs enforces it.
+MAX_ALTERNATIVES = 511
 
 
 def shop_gateway(endpoint):
@@ -21,22 +27,36 @@ def shop_gateway(endpoint):
     return None
 
 
-def catalog_policy(primary, payload, *, metadata_routes=(), windows_only=False):
+def catalog_routes(primary):
+    """Return the shop's own published routes and the gateway-wide ones."""
+
+    shop_routes, metadata_routes = {primary["baseUrl"].rstrip("/")}, set()
+    if bound := shop_gateway(primary["baseUrl"]):
+        gateway, _ = bound
+        # The gateway-wide rows describe models, not permission to add them.
+        for origin in (gateway.origin, *CATALOG_ORIGINS.get(gateway.origin, ())):
+            shop_routes.add(origin + primary["baseUrl"][len(gateway.origin):])
+            metadata_routes.add(origin + gateway.base_url[len(gateway.origin):])
+    return shop_routes, metadata_routes
+
+
+def chat_rows(primary, payload):
+    """Yield (model id, row, whether the row is on the shop's own route)."""
+
     def mapping(value):
         return value if isinstance(value, dict) else {}
 
     if not isinstance(payload, dict) or ("typeCode" in payload and payload["typeCode"] != 1):
-        return primary
+        return
+    shop_routes, metadata_routes = catalog_routes(primary)
     models_section = mapping(mapping(payload.get("content")).get("models"))
-    providers = mapping(models_section.get("providers"))
-    found, ambiguous, windows = {}, set(), {}
-    for provider in providers.values():
+    for provider in mapping(models_section.get("providers")).values():
         if not isinstance(provider, dict) or provider.get("api") != primary["api"]:
             continue
         endpoint = provider.get("baseUrl")
         if not isinstance(endpoint, str):
             continue
-        exact = endpoint.rstrip("/") == primary["baseUrl"].rstrip("/")
+        exact = endpoint.rstrip("/") in shop_routes
         if not exact and endpoint.rstrip("/") not in metadata_routes:
             continue
         models = provider.get("models")
@@ -49,16 +69,23 @@ def catalog_policy(primary, payload, *, metadata_routes=(), windows_only=False):
                     or not key.isprintable() or (item.get("modelCategory") or "chat") != "chat"
                     or key.removeprefix("openai/") == "gpt-image-2"):
                 continue
-            window = item.get("contextWindow")
-            windows.setdefault(key, set()).add(window if type(window) is int and 1024 <= window <= 2**31-1 else None)
-            if not exact or windows_only:
-                continue
-            entry = {"id": key}
-            if isinstance(item.get("input"), list):
-                entry["vision"] = "image" in item["input"]
-            if key in found and entry != found[key]:
-                ambiguous.add(key)
-            found[key] = entry
+            yield key, item, exact
+
+
+def catalog_policy(primary, payload, *, windows_only=False):
+    found, ambiguous, windows = {}, set(), {}
+    for key, item, exact in chat_rows(primary, payload):
+        window = item.get("contextWindow")
+        windows.setdefault(key, set()).add(window if type(window) is int and 1024 <= window <= 2**31-1 else None)
+        if not exact or windows_only:
+            continue
+        # The provider's baseUrl is never copied: requests keep the tenant's own route.
+        entry = {"id": key}
+        if isinstance(item.get("input"), list):
+            entry["vision"] = "image" in item["input"]
+        if key in found and entry != found[key]:
+            ambiguous.add(key)
+        found[key] = entry
     for key in ambiguous:
         found.pop(key, None)
     def enrich(model):
@@ -69,28 +96,50 @@ def catalog_policy(primary, payload, *, metadata_routes=(), windows_only=False):
 
     policy = enrich({**primary, **found.pop(primary["id"], {})})
     if found:
-        policy["alternatives"] = [enrich(found[k]) for k in sorted(found)[:63]]
+        policy["alternatives"] = [enrich(found[k]) for k in sorted(found)[:MAX_ALTERNATIVES]]
     elif primary.get("alternatives"):
         policy["alternatives"] = [enrich(m) for m in primary["alternatives"]]
     return policy
 
 
-def discover_policy(primary, catalog_url, *, windows_only=False):
-    routes = set()
-    bound = shop_gateway(primary.get("baseUrl"))
-    if bound and catalog_url == bound[0].model_catalog_url(bound[1]):
-        gateway, _ = bound
-        # The shop catalog also publishes definitions under its gateway-wide URL.
-        # These rows describe limits, not permission to add models or reroute credentials.
-        routes.add(gateway.base_url)
-        if gateway == MODEL_GATEWAY_CONFIGS["global"]:
-            routes.add("https://api.unitag.xyz/aigateway/v1")
+def catalog_names(primary, payload):
+    """Map model ids to their published names; conflicting names stay unknown."""
+
+    shop, shared = {}, {}
+    for key, item, exact in chat_rows(primary, payload):
+        name = item.get("name")
+        name = " ".join(name.split())[:160] if isinstance(name, str) else ""
+        if name and name.isprintable():
+            (shop if exact else shared).setdefault(key, set()).add(name)
+    return {key: next(iter(names)) for key, names in {**shared, **shop}.items() if len(names) == 1}
+
+
+def display_names(ids, names):
+    """Label every model, adding the id only where a published name is not unique."""
+
+    labels = {i: names.get(i) or i for i in ids}
+    counts = Counter(labels.values())
+    return {i: label if label == i or counts[label] == 1 else f"{label} ({i})" for i, label in labels.items()}
+
+
+def fetch_catalog(catalog_url):
     try:
         with urlopen(Request(catalog_url, headers={"Accept": "application/json"}), timeout=3) as response:
             limit = 2 * 1024 * 1024
             body = response.read(limit + 1)
         if len(body) <= limit:
-            return catalog_policy(primary, json.loads(body), metadata_routes=routes, windows_only=windows_only)
+            return json.loads(body)
     except (OSError, HTTPException, ValueError, RecursionError):
         pass
-    return primary
+    return None
+
+
+def discover_policy(primary, catalog_url, *, windows_only=False):
+    return catalog_policy(primary, fetch_catalog(catalog_url), windows_only=windows_only)
+
+
+def discover_names(primary):
+    """Read names for a shop route without a credential; {} when unavailable."""
+
+    bound = shop_gateway(primary.get("baseUrl"))
+    return catalog_names(primary, fetch_catalog(bound[0].model_catalog_url(bound[1]))) if bound else {}

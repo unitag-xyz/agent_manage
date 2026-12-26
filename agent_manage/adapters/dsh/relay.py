@@ -184,6 +184,8 @@ class Relay:
                             raise APIError("NOT_FOUND", "Installation receipt unavailable")
                     elif m == "installed.catalog" and not p and self.manifest.get("installedRoster"):
                         self.manifest["agents"] = result = await self.native.installed_catalog()
+                    elif m == "model.names" and not p:
+                        result = await self.native.model_names()
                     elif m in NATIVE:
                         if p.get("agent") not in self.manifest[
                             "agents"

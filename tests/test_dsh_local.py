@@ -171,7 +171,10 @@ class DshLocalTests(unittest.TestCase):
                        side_effect=lambda primary, url: {**primary, "alternatives":[{"id":"other"}]}) as fetch:
                 self.assertNotIn("test-only", json.dumps(cli.configure_instance(req)))
             self.assertEqual(fetch.call_args.args[1], "https://unitag.dola.fi/aigateway/api/frontend/aimodels/byProvider/shop")
-            self.assertEqual(cli.get_supported_models()["supported_model_refs"], ["flash","other"])
+            with patch("agent_manage.adapters.dsh.v0_2_2_rc1.execution.discover_names", return_value={"flash":"Flash V4"}):
+                listed = cli.get_supported_models()
+            self.assertEqual(listed["supported_model_refs"], ["flash","other"])
+            self.assertEqual([m["name"] for m in listed["models"]], ["Flash V4","other"])
             policy = json.loads(cli.policy.read_text())
             index = root / "workspace/public/index.html"
             self.assertIn("https://example.invalid/",index.read_text())

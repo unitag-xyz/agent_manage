@@ -8,6 +8,7 @@ from ....core.errors import APIError
 from ....core.runtime import CURRENT_WRITE_GUARD
 from ....core.store import now_ms
 from ...base import InlineAttachments
+from .catalog import display_names
 from .client import Native
 from .initial_thread import mark_initial_open, register_initial_threads
 from .upload import LocalUploadDelivery
@@ -315,7 +316,7 @@ class DshAdapter:
             return {**self.detail(row), **pressure}
         if method in ("threads.models.list", "threads.thinking.get"):
             await self.client.start()
-            return self.selection(row, method)
+            return await self.selection(row, method)
         segments = row["data"]["segments"]
         if method == "segments.list":
             return {
@@ -466,17 +467,19 @@ class DshAdapter:
     def args(self, row, seg):
         return {"session": seg, "agent": self.agents[row["data"]["agentId"]][0]}
 
-    def selection(self, row, method):
+    async def selection(self, row, method):
         data = row["data"]
         mid = data.get("modelId") or self.default
         if method == "threads.models.list":
+            names = display_names(self.models, await self.client.model_names())
             return {
                 "threadId": row["id"],
                 "modelId": mid,
                 "usesDefault": not data.get("modelId"),
                 "canRestoreDefault": True,
                 "items": [
-                    {"modelId": m, "name": m, "available": True} for m in self.models
+                    {"modelId": m, "name": names[m], "available": True}
+                    for m in self.models
                 ],
             }
         levels = self.models.get(mid, [])
@@ -651,7 +654,7 @@ class DshAdapter:
             data.update(modelId=model, effort=effort)
             self.store.object("thread", self.runtime_id, row["native"], data)
             return {
-                **self.selection(
+                **await self.selection(
                     row,
                     "threads.models.list"
                     if method == "threads.models.update"
