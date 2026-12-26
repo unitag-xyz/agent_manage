@@ -7,11 +7,13 @@ import hashlib
 import os
 import secrets
 import shutil
+from contextlib import contextmanager
 from pathlib import Path
 from time import perf_counter
 from typing import Dict, List, Optional
 
 from .local import LocalRunner
+from ...core.model_refs import MANAGED_MODEL_PROVIDER
 from ...error_details import command_error_details, embedded_error_payload
 from ...file_io import atomic_write_bytes, encode_json, stage_bytes
 from .v2026_7.restart_policy import host_restart_required, standard_host_reload_available
@@ -43,7 +45,7 @@ class ManagerCore:
     WEIXIN_PLUGIN_ID = "openclaw-weixin"
     WEIXIN_PLUGIN_PACKAGE = "@tencent-weixin/openclaw-weixin"
     WEIXIN_DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com"
-    MANAGED_MODEL_PROVIDER = "unipay-fun"
+    MANAGED_MODEL_PROVIDER = MANAGED_MODEL_PROVIDER
     OPENAI_MODEL_PROVIDER = "openai"
     IMAGE_MODEL_PROVIDER = OPENAI_MODEL_PROVIDER
     IMAGE_MODEL_ID = "gpt-image-2"
@@ -249,6 +251,19 @@ class ManagerCore:
             self.config_path.read_bytes(),
             self.config_path.stat().st_mode & 0o777,
         )
+
+    @contextmanager
+    def _own_config_command(self):
+        """Run an OpenClaw command that rewrites the config without losing the Manager's ownership of it.
+
+        A config that had already changed independently stays foreign."""
+        owned = getattr(self, "_last_config_write", None)
+        ours = owned is not None and owned[0] == self.config_path and self._config_digest() == owned[1]
+        try:
+            yield
+        finally:
+            if ours:
+                self._last_config_write = (self.config_path, self._config_digest())
 
     def _safe_restore_config_snapshot(
         self,

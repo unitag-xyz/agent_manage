@@ -119,10 +119,11 @@ class ProvisioningMixin:
         ]
         if model:
             args.extend(["--model", model])
-        result = self.runner.run(
-            args,
-            timeout=self.OPENCLAW_COMMAND_TIMEOUT_SECONDS,
-        )
+        with self._own_config_command():
+            result = self.runner.run(
+                args,
+                timeout=self.OPENCLAW_COMMAND_TIMEOUT_SECONDS,
+            )
         payload = self.runner._extract_json(result.stdout) if result.stdout.strip() else {}
         payload["command"] = result.command_text
         payload["returncode"] = result.returncode
@@ -1014,10 +1015,11 @@ class ProvisioningMixin:
 
     def _safe_delete_agent(self, agent_name: str) -> Dict[str, object]:
         try:
-            result = self.runner.run_json(
-                [self.bin, "agents", "delete", agent_name, "--force", "--json"],
-                timeout=self.OPENCLAW_COMMAND_TIMEOUT_SECONDS,
-            )
+            with self._own_config_command():
+                result = self.runner.run_json(
+                    [self.bin, "agents", "delete", agent_name, "--force", "--json"],
+                    timeout=self.OPENCLAW_COMMAND_TIMEOUT_SECONDS,
+                )
             return {"step": "rollback.agents.delete", "result": result}
         except Exception as exc:
             return {"step": "rollback.agents.delete", "error": str(exc)}

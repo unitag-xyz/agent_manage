@@ -63,7 +63,8 @@ class Relay:
         self.version = version
         self.runtime, self.generation, self.peer_uid = runtime, generation, peer_uid
         self.root = ctx.state_dir
-        self.writer = None
+        # link reserves the only connection; writer receives events once its manifest is sent.
+        self.link = self.writer = None
         self.native = client.Native(ctx, cfg, self.event, self.lost, instance_shell=(
             Path(policy) == Path("/var/lib/unitag-dsh/chat2.json") and os.geteuid() == os.getuid() == 1000
             and os.getegid() == os.getgid() == 1000 and os.environ.get("UNITAG_AGENT_MANAGER_ENGINE") == "dsh"
@@ -82,8 +83,8 @@ class Relay:
                 w.close()
 
     def lost(self):
-        if self.writer:
-            self.writer.close()
+        if self.link:
+            self.link.close()
 
     async def handle(self, r, w):
         staged = {}
@@ -116,9 +117,9 @@ class Relay:
                 return
             connected = hello["mode"] == "connect"
             if connected:
-                if self.writer is not None:
+                if self.link is not None:
                     return
-                self.writer = w
+                self.link = w
             await self.native.start()
             if self.manifest.get("installedRoster"):
                 self.manifest["agents"] = await self.native.installed_catalog()
@@ -131,6 +132,8 @@ class Relay:
                     }
                 )
             )
+            if connected:
+                self.writer = w
             await w.drain()
             if not connected:
                 return
@@ -224,8 +227,8 @@ class Relay:
         finally:
             for t in list(staged):
                 drop(t)
-            if self.writer is w:
-                self.writer = None
+            if self.link is w:
+                self.link = self.writer = None
             w.close()
 
 

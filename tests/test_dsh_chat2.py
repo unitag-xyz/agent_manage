@@ -480,7 +480,7 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(detail["currentSegmentId"], t["currentSegmentId"])
         self.assertEqual(history["items"], [])
         models = await self.rpc(ws, "threads.models.list", threadId=tid)
-        self.assertEqual(models["modelId"], "fixture")
+        self.assertEqual(models["modelId"], "unipay-fun/fixture")
         self.assertEqual(self.calls, 0)
         await self.rpc(ws, "events.subscribe", threadId=t["threadId"])
         run = await self.op(ws, "runs.create", threadId=t["threadId"],
@@ -551,8 +551,8 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNot(native.proc, first)
         # The withdrawn choice falls back to the new default instead of failing every message.
         models = await self.rpc(ws, "threads.models.list", threadId=tid)
-        self.assertEqual((models["modelId"], models["usesDefault"]), ("fixture-3", True))
-        self.assertEqual([m["modelId"] for m in models["items"]], ["fixture-3", "fixture"])
+        self.assertEqual((models["modelId"], models["usesDefault"]), ("unipay-fun/fixture-3", True))
+        self.assertEqual([m["modelId"] for m in models["items"]], ["unipay-fun/fixture-3", "unipay-fun/fixture"])
         self.assertIsNone((await self.rpc(ws, "threads.thinking.get", threadId=tid))["thinkingLevel"])
         # Requests racing a replacement wait for the new worker.
         self.store_models(policy, "fixture-4", "fixture")
@@ -567,16 +567,20 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
         # A list the worker rejects leaves the previous one in service.
         self.store_models(policy, "fixture", "bad", "bad")
         self.assertEqual(await native.refresh_model(), "failed")
-        self.assertEqual(await native.refresh_model(), "current")
+        kept = native.proc
+        await native.start()
+        self.assertTrue(native.refresh_task.done())
+        self.assertIs(native.proc, kept)
+        self.assertEqual(await native.refresh_model(), "failed")
         models = await self.rpc(ws, "threads.models.list", threadId=tid)
-        self.assertEqual(models["modelId"], "fixture-4")
+        self.assertEqual(models["modelId"], "unipay-fun/fixture-4")
         run = await self.op(ws, "runs.create", threadId=tid, message="still here",
                             expectedCurrentSegmentId=t["currentSegmentId"])
         self.assertEqual(await self.finished(ws, run), "completed")
 
     async def refresh_through_relay(self, ws, relay, root, tid):
         """The command, the running relay and the shared Manager agree within one generation."""
-        from agent_manage.adapters.dsh.v0_2_2_rc1 import execution
+        from agent_manage.adapters.dsh.v0_2_2_rc1 import client, execution
 
         sockets = root / "chat"
         sockets.mkdir(mode=0o700)
@@ -591,18 +595,40 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
               unittest.mock.patch.object(execution, "fetch_catalog", return_value=payload)):
             result = await asyncio.to_thread(cli.update_model_catalog)
         self.assertEqual((result["applied"], result["added"], result["removed"]),
-                         ("now", ["fixture-9"], ["fixture-2"]))
+                         ("now", ["p/fixture-9"], ["unipay-fun/fixture-2"]))
         self.assertNotEqual(relay.native.proc.pid, pid)
-        ids = ["fixture", "fixture-9"]
+        ids = ["unipay-fun/fixture", "unipay-fun/fixture-9"]
         self.assertEqual([m["modelId"] for m in (await self.rpc(ws, "threads.models.list", threadId=tid))["items"]], ids)
-        await self.op(ws, "threads.models.update", threadId=tid, modelId="fixture-9")
+        await self.op(ws, "threads.models.update", threadId=tid, modelId="unipay-fun/fixture-9")
         # A new connection passes the generation check with the refreshed list.
         await ws.close()
         ws = await self.platform_ws()
         self.assertEqual("hello", (await ws.receive_json(timeout=10))["type"])
-        self.assertEqual((await self.rpc(ws, "threads.models.list", threadId=tid))["modelId"], "fixture-9")
+        self.assertEqual((await self.rpc(ws, "threads.models.list", threadId=tid))["modelId"], "unipay-fun/fixture-9")
         thread = await self.rpc(ws, "threads.get", threadId=tid)
         run = await self.op(ws, "runs.create", threadId=tid, message="new model",
+                            expectedCurrentSegmentId=thread["currentSegmentId"])
+        self.assertEqual(await self.finished(ws, run), "completed")
+        self.assertEqual(self.last_request["model"], "fixture-9")
+        # Providers read in the container reach the Manager with the first list that needs them.
+        native = relay.native
+        labels = {"fixture-9": "Fixture Nine"}, {"fixture": "deepseek", "fixture-9": "google"}
+        native.names, native.names_task, native.names_expiry = {}, None, 0
+        with (unittest.mock.patch.object(client, "shop_gateway", return_value=True),
+              unittest.mock.patch.object(client, "discover_labels", return_value=labels)):
+            models = await self.rpc(ws, "threads.models.list", threadId=tid)
+        self.assertEqual((models["modelId"], [(m["modelId"], m["name"]) for m in models["items"]]),
+                         ("google/fixture-9", [("deepseek/fixture", "fixture"), ("google/fixture-9", "Fixture Nine")]))
+        self.assertEqual((await self.rpc(ws, "threads.thinking.get", threadId=tid))["modelId"], "google/fixture-9")
+        # A page opened earlier may still send the reference it was shown.
+        for sent, model in (("deepseek/fixture", "deepseek/fixture"), ("unipay-fun/fixture-9", "google/fixture-9")):
+            await self.op(ws, "threads.models.update", threadId=tid, modelId=sent)
+            self.assertEqual((await self.rpc(ws, "threads.models.list", threadId=tid))["modelId"], model)
+        await ws.close()
+        ws = await self.platform_ws()
+        self.assertEqual("hello", (await ws.receive_json(timeout=10))["type"])
+        self.assertEqual((await self.rpc(ws, "threads.models.list", threadId=tid))["modelId"], "google/fixture-9")
+        run = await self.op(ws, "runs.create", threadId=tid, message="native id",
                             expectedCurrentSegmentId=thread["currentSegmentId"])
         self.assertEqual(await self.finished(ws, run), "completed")
         self.assertEqual(self.last_request["model"], "fixture-9")
@@ -729,7 +755,7 @@ class DshChat2Tests(unittest.IsolatedAsyncioTestCase):
             (await self.rpc(a, "threads.models.list", threadId=other["threadId"]))[
                 "modelId"
             ],
-            "fixture",
+            "unipay-fun/fixture",
         )
         await self.op(a, "threads.thinking.update", threadId=t, thinkingLevel="low")
         self.assertEqual(

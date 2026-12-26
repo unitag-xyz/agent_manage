@@ -16,12 +16,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from ....core.errors import APIError
+from ....core.model_refs import model_references
 from ....file_io import write_private_json
 from ....homepage import initialize_homepage
 from ....skill_installation import SkillInstallerMixin
 from .roster import installed_agents
-from .catalog import (discover_names, discover_policy, display_names, fetch_catalog, refresh_policy,
-                      shop_gateway)
+from .catalog import (catalog_providers, discover_labels, discover_policy, display_names, fetch_catalog,
+                      refresh_policy, shop_gateway)
 from ....settings import MODEL_GATEWAY_CONFIGS, normalize_image_quality, normalize_public_base_url
 
 ROOT = Path("/var/lib/unitag-dsh")
@@ -139,7 +140,10 @@ class Local(SkillInstallerMixin):
             raise ValueError("Both an instance credential and a configured DSH model are required")
         model_policy = {"id": model, "baseUrl": MODEL_GATEWAY_CONFIGS[req.model_env].model_base_url(req.ai_shop),
                         "api": "openai-completions"}
-        if old and (old.get("key") != key or any(old.get("model", {}).get(k) != v for k, v in model_policy.items())):
+        # Provisioning repeats its original model id, which update-model may have replaced since.
+        known = {old.get("model", {}).get("id"), old.get("provisionedModel")}
+        if old and (old.get("key") != key or model not in known
+                    or any(old.get("model", {}).get(k) != model_policy[k] for k in ("baseUrl", "api"))):
             raise APIError("CONFLICT", "Replacing a provisioned DSH model policy needs coordinated runtime reload")
         if not old and not self.dry_run:
             model_policy = discover_policy(model_policy, MODEL_GATEWAY_CONFIGS[req.model_env].model_catalog_url(req.ai_shop))
@@ -274,44 +278,58 @@ class Local(SkillInstallerMixin):
     def check_server_status(self):
         return {"ok": True, "runtime": "dsh", "version": rpc("agent.list")["dshVersion"]}
 
-    def get_current_model(self):
+    def _model(self):
         if not self.policy.is_file():
             raise APIError("NOT_READY", "DSH instance model is not configured")
-        model = json.loads(self.policy.read_text())["model"]["id"]
-        return {"ok": True, "current_model": model, "configured_default_model": model}
+        return json.loads(self.policy.read_text())["model"]
+
+    def get_current_model(self):
+        model = self._model()
+        reference = model_references([model["id"]], discover_labels(model)[1])[model["id"]]
+        return {"ok": True, "current_model": reference, "configured_default_model": reference}
 
     def update_model_catalog(self):
         with self._locked():
-            before = self.get_current_model()["current_model"]
+            before = self._model()["id"]
             settings = json.loads(self.policy.read_text())
             old = settings["model"]
             bound = shop_gateway(old["baseUrl"])
             if bound is None:
                 raise APIError("UNSUPPORTED", "The configured DSH model route has no shop catalog")
-            model = refresh_policy(old, fetch_catalog(bound[0].model_catalog_url(bound[1])))
+            catalog = fetch_catalog(bound[0].model_catalog_url(bound[1]))
+            model = refresh_policy(old, catalog)
             if model is None:
                 raise APIError("NOT_READY", "The shop model catalog is unavailable or empty; models are unchanged")
             previous, ids = ([m["id"] for m in (x, *x.get("alternatives", []))] for x in (old, model))
-            result = {"ok": True, "current_model_before": before, "current_model_after": model["id"],
-                      "supported_model_refs": ids, "added": sorted(set(ids) - set(previous)),
-                      "removed": sorted(set(previous) - set(ids)), "changed": model != old}
+            refs = model_references([*previous, *ids], catalog_providers(old, catalog))
+            result = {"ok": True, "current_model_before": refs[before], "current_model_after": refs[model["id"]],
+                      "supported_model_refs": [refs[i] for i in ids],
+                      "added": sorted(refs[i] for i in set(ids) - set(previous)),
+                      "removed": sorted(refs[i] for i in set(previous) - set(ids)), "changed": model != old}
             if self.dry_run:
                 return {**result, "dry_run": True}
             if model != old:
-                write_private_json(self.policy, {**settings, "model": model})
-            states = refresh_running_chat(self.relays)
-            if "failed" in states:
+                origin = {} if model["id"] == before else {"provisionedModel": settings.get("provisionedModel", before)}
+                write_private_json(self.policy, {**settings, **origin, "model": model})
+            try:
+                states = refresh_running_chat(self.relays)
+                if "failed" in states:
+                    raise APIError("DSH_MODEL_REFRESH_FAILED",
+                                   "Chat could not load the new models; it keeps serving the previous list")
+            except Exception:
                 if model != old:
                     write_private_json(self.policy, settings)
-                raise APIError("DSH_MODEL_REFRESH_FAILED", "Chat could not load the new models; the previous list is kept")
+                raise
             applied = ("restart_required" if "exited" in states else "when_idle" if "busy" in states
                        else "now" if states else "next_use")
             return {**result, "applied": applied, "restart_required": applied == "restart_required"}
 
     def get_supported_models(self):
-        result = self.get_current_model()
-        model = json.loads(self.policy.read_text())["model"]
+        model = self._model()
         ids = [x["id"] for x in (model, *model.get("alternatives", []))]
-        return {**result, "supported_model_refs": ids, "models": [
-            {"id": i, "model_ref": i, "name": name}
-            for i, name in display_names(ids, discover_names(model)).items()]}
+        names, providers = discover_labels(model)
+        refs = model_references(ids, providers)
+        return {"ok": True, "current_model": refs[model["id"]], "configured_default_model": refs[model["id"]],
+                "supported_model_refs": [refs[i] for i in ids], "models": [
+                    {"id": i, "model_ref": refs[i], "name": name}
+                    for i, name in display_names(ids, names).items()]}

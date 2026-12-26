@@ -8,7 +8,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_manage.adapters.openclaw.local import CommandError, CommandResult
+from agent_manage.adapters.openclaw.local import CommandError, CommandResult, LocalRunner
 from agent_manage.models import (
     AddAgentRequest,
     AddAgentsRequest,
@@ -88,6 +88,33 @@ class WorkspaceCreatingRunner(FakeRunner):
             workspace = Path(args[args.index("--workspace") + 1])
             workspace.mkdir(parents=True, exist_ok=True)
         return super().run_json(args, timeout=timeout)
+
+
+class ConfigRewritingRunner(FakeRunner):
+    """Like the real CLI: adding or deleting an Agent also saves openclaw.json."""
+
+    def __init__(self, config_path, **kwargs):
+        super().__init__(**kwargs)
+        self.config_path = Path(config_path)
+
+    def _save(self, argv):
+        if argv[1:3] not in (["agents", "add"], ["agents", "delete"]):
+            return
+        config = json.loads(self.config_path.read_text(encoding="utf-8"))
+        rows = config.setdefault("agents", {}).setdefault("list", [])
+        rows[:] = [row for row in rows if row["id"] != argv[3]]
+        if argv[2] == "add":
+            rows.append({"id": argv[3]})
+        config["meta"] = {"saves": config.get("meta", {}).get("saves", 0) + 1}
+        self.config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    def run(self, args, timeout=None, stream_output=False):
+        self._save(list(args))
+        return super().run(args, timeout, stream_output)
+
+    def run_json(self, args, timeout=None):
+        self._save(list(args))
+        return super().run_json(args, timeout)
 
 
 class FailingPrepareManager(InstanceManagerV2):
@@ -3306,6 +3333,43 @@ class CreateInstanceV2Test(unittest.TestCase):
                 ["bot-b-im-bot"],
             )
 
+    def test_weixin_dry_run_reports_the_plan_without_touching_files(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            config_path = root / "openclaw.json"
+            self._write_host_config(config_path, {
+                "agents": {"list": [{"id": "demo"}]},
+                "plugins": {"entries": {"openclaw-weixin": {"enabled": True}}},
+                "channels": {"openclaw-weixin": {"accounts": {"old-im-bot": {"enabled": True}}}},
+            })
+            manager = InstanceManagerV2(FakeRunner(dry_run=True), config_path=str(config_path))
+            add = AddWeixinBotRequest(agent_name="demo", ilink_bot_id="new@im.bot", bot_token="wx-token",
+                                      ilink_user_id="wx-user-1")
+
+            def files():
+                return {str(p.relative_to(root)): p.read_bytes() if p.is_file() else None for p in root.rglob("*")}
+
+            # A first bot must not even create the plugin's directories.
+            before = files()
+            self.assertTrue(manager.add_weixin_bot(add)["ok"])
+            self.assertEqual(files(), before)
+
+            accounts = root / "openclaw-weixin" / "accounts"
+            accounts.mkdir(parents=True)
+            (accounts / "old-im-bot.json").write_text(json.dumps({"token": "keep", "userId": "wx-user-1"}))
+            (accounts / "old-im-bot.sync.json").write_text("{}")
+            (accounts.parent / "accounts.json").write_text(json.dumps(["old-im-bot"]))
+            before = files()
+            added = manager.add_weixin_bot(add)
+            deleted = manager.delete_weixin_bot(DeleteWeixinBotRequest(ilink_bot_id="old@im.bot"))
+            self.assertEqual(files(), before)
+            self.assertIn("old-im-bot", json.dumps(added))
+            self.assertNotIn("wx-token", json.dumps(added))
+            self.assertEqual({Path(p).name for p in deleted["state_delete"]["deleted_files"]},
+                             {"old-im-bot.json", "old-im-bot.sync.json"})
+            self.assertEqual(deleted["state_delete"]["remaining_index_count"], 0)
+            self.assertTrue(deleted["state_delete"]["skipped"])
+
     def test_delete_weixin_bot_requires_existing_account(self):
         runner = FakeRunner()
 
@@ -3931,6 +3995,56 @@ class CreateInstanceV2Test(unittest.TestCase):
                 "rollback.config.restore",
             )
             self.assertTrue(payload["rollback"][-1]["result"]["restored"])
+
+    def _fail_create_late(self, root, runner):
+        (root / "template").mkdir()
+        self._write_archive(root / "template" / "base.zip", {"SOUL.md": "base\n"})
+        config_path = root / "openclaw.json"
+        self._write_host_config(config_path, {"agents": {"list": []}, "gateway": {
+            "mode": "local", "auth": {"mode": "token", "token": "original-token"}}})
+        original = config_path.read_bytes()
+        manager = FailingWorkspaceDefaultsManager(
+            runner, template_root=str(root / "template"), config_path=str(config_path))
+        with self.assertRaises(RuntimeError) as raised:
+            manager.create_instance(CreateInstanceRequest(
+                template_name="base", model_key="new-model-key", workspace_root=str(root / "data")))
+        rollback = json.loads(str(raised.exception))["rollback"]
+        self.assertIn("rollback.agents.delete", [step["step"] for step in rollback])
+        return config_path, original, rollback[-1]
+
+    def test_late_create_failure_restores_config_after_openclaw_deletes_the_agent(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            config_path, original, last = self._fail_create_late(root, ConfigRewritingRunner(root / "openclaw.json"))
+            self.assertTrue(last.get("result", {}).get("restored"), last)
+            self.assertEqual(config_path.read_bytes(), original)
+
+    def test_rollback_keeps_a_config_changed_by_someone_else_before_the_delete(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            runner = ConfigRewritingRunner(root / "openclaw.json")
+
+            def edit(manager, workspace):
+                config = json.loads(runner.config_path.read_text(encoding="utf-8"))
+                config["external"] = True
+                runner.config_path.write_text(json.dumps(config), encoding="utf-8")
+                return {"step": "rollback.workspace.purge", "result": {"deleted": False}}
+
+            with patch.object(InstanceManagerV2, "_safe_purge_workspace", edit):
+                config_path, _, last = self._fail_create_late(root, runner)
+            self.assertIn("changed independently", last["error"])
+            self.assertTrue(json.loads(config_path.read_text(encoding="utf-8"))["external"])
+
+    @unittest.skipUnless(os.environ.get("AGENT_MANAGE_TEST_OPENCLAW_BIN"), "requires an installed OpenClaw")
+    def test_late_create_failure_restores_config_with_installed_openclaw(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            env = {"HOME": tmpdir, "OPENCLAW_STATE_DIR": tmpdir, "OPENCLAW_CONFIG_PATH": str(root / "openclaw.json")}
+            with patch.dict(os.environ, env):
+                runner = LocalRunner(openclaw_bin=os.environ["AGENT_MANAGE_TEST_OPENCLAW_BIN"])
+                config_path, original, last = self._fail_create_late(root, runner)
+            self.assertTrue(last.get("result", {}).get("restored"), last)
+            self.assertEqual(config_path.read_bytes(), original)
 
     def test_add_agent_registers_primary_and_manifest_agents(self):
         with tempfile.TemporaryDirectory() as tmp:

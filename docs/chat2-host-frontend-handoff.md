@@ -152,7 +152,9 @@ attachment ID. Cancelling an unsent draft is local only.
   switch segment and start a fresh page. For previews, use the sidebar title
   or a small, authorized history page. Browser navigation keeps opaque
   thread IDs; instance and thread authorization still apply on reopening.
-- Read model choices and effective model using `threads.models.list`. If the
+- Read model choices and effective model using `threads.models.list`. Every engine
+  returns `modelId` as `provider/model`; group by the part before the first `/` and
+  send the value back unchanged. If the
   pinned model is gone, send `threads.models.update {runtimeId,threadId,modelId:null,clientRequestId}`,
   wait for the Operation and reread before sending. Do not send after
   `THREAD_BUSY` or an unknown update outcome.

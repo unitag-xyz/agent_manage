@@ -555,9 +555,16 @@ class ChannelManagementMixin:
     ) -> Dict[str, object]:
         state_root = self.config_path.parent / self.WEIXIN_PLUGIN_ID
         accounts_dir = state_root / "accounts"
-        accounts_dir.mkdir(parents=True, exist_ok=True)
         account_path = accounts_dir / f"{account_id}.json"
         index_path = state_root / "accounts.json"
+        result = {
+            "state_dir": str(state_root),
+            "account_path": str(account_path),
+            "index_path": str(index_path),
+        }
+        if self.runner.dry_run:
+            return {**result, "skipped": True}
+        accounts_dir.mkdir(parents=True, exist_ok=True)
 
         payload = {
             "token": bot_token,
@@ -590,11 +597,7 @@ class ChannelManagementMixin:
             encoding="utf-8",
         )
 
-        return {
-            "state_dir": str(state_root),
-            "account_path": str(account_path),
-            "index_path": str(index_path),
-        }
+        return result
 
     def _load_weixin_account_state(self, account_id: str) -> Optional[Dict[str, object]]:
         account_path = self._weixin_accounts_dir() / f"{account_id}.json"
@@ -615,7 +618,8 @@ class ChannelManagementMixin:
             target = accounts_dir / f"{account_id}{suffix}"
             if target.exists():
                 try:
-                    target.unlink()
+                    if not self.runner.dry_run:
+                        target.unlink()
                 except FileNotFoundError:
                     continue
                 deleted_files.append(str(target))
@@ -628,14 +632,16 @@ class ChannelManagementMixin:
                 parsed = []
             if isinstance(parsed, list):
                 remaining_ids = [item for item in parsed if isinstance(item, str) and item != account_id]
-                index_path.write_text(
-                    json.dumps(remaining_ids, indent=2, ensure_ascii=False) + "\n",
-                    encoding="utf-8",
-                )
+                if not self.runner.dry_run:
+                    index_path.write_text(
+                        json.dumps(remaining_ids, indent=2, ensure_ascii=False) + "\n",
+                        encoding="utf-8",
+                    )
         return {
             "deleted_files": deleted_files,
             "index_path": str(index_path),
             "remaining_index_count": len(remaining_ids),
+            **({"skipped": True} if self.runner.dry_run else {}),
         }
 
     def _clear_stale_weixin_accounts_for_user(
@@ -668,6 +674,8 @@ class ChannelManagementMixin:
             if (payload.get("userId") or "").strip() != value:
                 continue
             removed.append(account_id)
+            if self.runner.dry_run:
+                continue
             for suffix in (".json", ".sync.json", ".context-tokens.json"):
                 target = accounts_dir / f"{account_id}{suffix}"
                 if target.exists():
@@ -676,7 +684,7 @@ class ChannelManagementMixin:
                     except FileNotFoundError:
                         continue
 
-        if removed and index_path.exists():
+        if removed and index_path.exists() and not self.runner.dry_run:
             try:
                 parsed = json.loads(index_path.read_text(encoding="utf-8"))
             except json.JSONDecodeError:

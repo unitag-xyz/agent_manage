@@ -39,7 +39,7 @@ def catalog_routes(primary):
 
 
 def chat_rows(primary, payload):
-    """Yield (model id, row, whether the row is on the shop's own route)."""
+    """Yield (provider key, model id, row, whether the row is on the shop's own route)."""
 
     def mapping(value):
         return value if isinstance(value, dict) else {}
@@ -48,7 +48,7 @@ def chat_rows(primary, payload):
         return
     shop_routes, metadata_routes = catalog_routes(primary)
     models_section = mapping(mapping(payload.get("content")).get("models"))
-    for provider in mapping(models_section.get("providers")).values():
+    for provider_key, provider in mapping(models_section.get("providers")).items():
         if not isinstance(provider, dict) or provider.get("api") != primary["api"]:
             continue
         endpoint = provider.get("baseUrl")
@@ -67,12 +67,12 @@ def chat_rows(primary, payload):
                     or not key.isprintable() or (item.get("modelCategory") or "chat") != "chat"
                     or key.removeprefix("openai/") == "gpt-image-2"):
                 continue
-            yield key, item, exact
+            yield str(provider_key).strip(), key, item, exact
 
 
 def catalog_policy(primary, payload, *, windows_only=False):
     found, ambiguous, windows = {}, set(), {}
-    for key, item, exact in chat_rows(primary, payload):
+    for _, key, item, exact in chat_rows(primary, payload):
         window = item.get("contextWindow")
         windows.setdefault(key, set()).add(window if type(window) is int and 1024 <= window <= 2**31-1 else None)
         if not exact or windows_only:
@@ -118,7 +118,7 @@ def refresh_policy(current, payload):
 
     The route is kept. Details the catalog does not publish stay as configured."""
 
-    published = {key for key, _, exact in chat_rows(current, payload) if exact}
+    published = {key for _, key, _, exact in chat_rows(current, payload) if exact}
     if not published:
         return None
     known = {m["id"]: m for m in (current, *current.get("alternatives", []))}
@@ -138,12 +138,22 @@ def catalog_names(primary, payload):
     """Map model ids to their published names; conflicting names stay unknown."""
 
     shop, shared = {}, {}
-    for key, item, exact in chat_rows(primary, payload):
+    for _, key, item, exact in chat_rows(primary, payload):
         name = item.get("name")
         name = " ".join(name.split())[:160] if isinstance(name, str) else ""
         if name and name.isprintable():
             (shop if exact else shared).setdefault(key, set()).add(name)
     return {key: next(iter(names)) for key, names in {**shared, **shop}.items() if len(names) == 1}
+
+
+def catalog_providers(primary, payload):
+    """Map model ids to the catalog's provider keys, as OpenClaw does; the shop's own rows win."""
+
+    shop, shared = {}, {}
+    for provider, key, _, exact in chat_rows(primary, payload):
+        if 0 < len(provider) <= 100 and provider.isprintable():
+            (shop if exact else shared).setdefault(key, provider)
+    return {**shared, **shop}
 
 
 def display_names(ids, names):
@@ -170,8 +180,9 @@ def discover_policy(primary, catalog_url, *, windows_only=False):
     return catalog_policy(primary, fetch_catalog(catalog_url), windows_only=windows_only)
 
 
-def discover_names(primary):
-    """Read names for a shop route without a credential; {} when unavailable."""
+def discover_labels(primary):
+    """Read names and providers for a shop route without a credential; empty when unavailable."""
 
     bound = shop_gateway(primary.get("baseUrl"))
-    return catalog_names(primary, fetch_catalog(bound[0].model_catalog_url(bound[1]))) if bound else {}
+    payload = fetch_catalog(bound[0].model_catalog_url(bound[1])) if bound else None
+    return catalog_names(primary, payload), catalog_providers(primary, payload)

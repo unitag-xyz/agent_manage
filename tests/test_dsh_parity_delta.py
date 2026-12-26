@@ -1,6 +1,10 @@
+import asyncio
 import unittest
 import io
 import json
+import os
+import socket
+import tempfile
 from http.client import IncompleteRead
 from types import SimpleNamespace
 from pathlib import Path
@@ -8,7 +12,8 @@ from unittest.mock import AsyncMock, patch
 from agent_manage.adapters.dsh.platform_host import DshPlatformHost
 from agent_manage.core.errors import APIError
 
-from agent_manage.adapters.dsh.v0_2_2_rc1.catalog import catalog_names, catalog_policy, discover_policy, display_names
+from agent_manage.adapters.dsh.v0_2_2_rc1.catalog import (
+    catalog_names, catalog_policy, catalog_providers, discover_policy, display_names)
 
 
 class CatalogPolicyTest(unittest.TestCase):
@@ -58,6 +63,60 @@ class CatalogPolicyTest(unittest.TestCase):
         self.assertEqual(catalog_names(primary, payload), {"flash":"Flash V4","wide":"Wide"})
         for broken in (None, [], {"typeCode":1003, **payload}):
             self.assertEqual(catalog_names(primary, broken), {})
+
+    def test_both_engines_publish_the_same_model_references(self):
+        """One shop catalog, one contract: provider/model with the catalog's provider key."""
+        from agent_manage.adapters.dsh.relay_link import checked_model, public_model
+        from agent_manage.adapters.dsh.v0_2_2_rc1.adapter import DshAdapter
+        from agent_manage.adapters.openclaw.orchestrator import InstanceManagerV2
+        from agent_manage.adapters.openclaw.runtime import OpenClawRuntime
+
+        base = "https://unitag.dola.fi/aigateway/shop/v1"
+        payload = {"providers": {name: {"api": "openai-completions", "baseUrl": base, "models": [
+            {"id": i, "name": i.upper(), "input": ["text"]} for i in ids]} for name, ids in {
+            "deepseek": ["deepseek-v4-flash", "deepseek-v4-pro"], "dolaio": ["dolaio/gpt-5.4"], "google": ["gemini-3"]}.items()}}
+        primary = {"id": "deepseek-v4-flash", "api": "openai-completions", "baseUrl": base}
+        content = {"content": {"models": payload}}
+
+        manager = InstanceManagerV2(SimpleNamespace(openclaw_bin="openclaw", dry_run=True))
+        entries = manager._normalize_provider_catalog_models(models_config=payload, source_url="")["models"]
+        gateway = SimpleNamespace(call=AsyncMock(return_value={"models": [
+            {"id": e["id"], "provider": e["provider"], "name": e["definition"]["name"]} for e in entries]}))
+        openclaw = asyncio.run(OpenClawRuntime.configured_thread_models(SimpleNamespace(
+            gateway=gateway, model_reference=OpenClawRuntime.model_reference)))
+
+        dsh = object.__new__(DshAdapter)
+        dsh.set_models(checked_model(public_model(catalog_policy(primary, content), catalog_providers(primary, content))))
+        dsh.client = SimpleNamespace(model_names=AsyncMock(return_value=catalog_names(primary, content)))
+        listed = asyncio.run(dsh.selection({"id": "t", "data": {}}, "threads.models.list"))
+        self.assertEqual({i["modelId"]: i["name"] for i in listed["items"]},
+                         {k: v["name"] for k, v in openclaw.items()})
+        self.assertEqual({e["model_ref"] for e in entries}, set(openclaw))
+        self.assertEqual(listed["modelId"], "deepseek/deepseek-v4-flash")
+        self.assertIn("dolaio/gpt-5.4", openclaw)
+        thinking = asyncio.run(dsh.selection({"id": "t", "data": {}}, "threads.thinking.get"))
+        self.assertEqual(thinking["modelId"], listed["modelId"])
+        # Every published reference, the catalog id and the reference shown before a provider was known.
+        for value, native in (("deepseek/deepseek-v4-pro", "deepseek-v4-pro"), ("deepseek-v4-pro", "deepseek-v4-pro"),
+                              ("unipay-fun/deepseek-v4-pro", "deepseek-v4-pro"), ("dolaio/gpt-5.4", "dolaio/gpt-5.4"),
+                              (None, None)):
+            self.assertEqual(dsh.native_model(value), native)
+        for value in ("google/deepseek-v4-pro", "deepseek-v4-pr/deepseek-v4-pro", "", 7):
+            with self.assertRaises(APIError):
+                dsh.native_model(value)
+
+    def test_providers_prefer_the_shop_rows(self):
+        base = "https://unitag.dola.fi/aigateway"
+        primary = dict(id="flash", api="openai-completions", baseUrl=base + "/shop/v1")
+        def provider(url, *ids):
+            return {"api":primary["api"],"baseUrl":url,"models":[{"id":i} for i in ids]}
+        payload = {"content":{"models":{"providers":{
+            "wide":provider(base + "/v1", "flash", "extra"), " own ":provider(base + "/shop/v1", "flash", "twice"),
+            "later":provider(base + "/shop/v1", "twice"), "":provider(base + "/shop/v1", "blank")}}}}
+        self.assertEqual(catalog_providers(primary, payload), {"flash":"own","twice":"own","extra":"wide"})
+        # Two providers of one id do not remove it from the list.
+        self.assertIn("twice", [m["id"] for m in catalog_policy(primary, payload)["alternatives"]])
+        self.assertEqual(catalog_providers(primary, None), {})
 
     def test_only_shared_or_missing_names_expose_the_id(self):
         names = {"gpt":"GPT","dolaio/gpt":"GPT","flash":"Flash"}
@@ -146,8 +205,8 @@ class ModelNamesTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_names_are_cached_and_survive_a_failed_refresh(self):
         native = self.native()
-        with patch("agent_manage.adapters.dsh.v0_2_2_rc1.client.discover_names",
-                   side_effect=[{}, {"flash":"Flash"}, {}]) as fetch:
+        with patch("agent_manage.adapters.dsh.v0_2_2_rc1.client.discover_labels",
+                   side_effect=[({}, {}), ({"flash":"Flash"}, {}), ({}, {})]) as fetch:
             self.assertEqual(await native.model_names(), {})
             self.assertEqual(await native.model_names(), {})
             self.assertEqual(fetch.call_count, 1)
@@ -159,8 +218,26 @@ class ModelNamesTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((fetch.call_count, native.names), (3, {"flash":"Flash"}))
             await native.close()
 
+    async def test_providers_are_published_before_the_names_and_survive_a_failed_refresh(self):
+        events = []
+        async def event(frame):
+            events.append(frame["model"].get("provider"))
+        native = self.native()
+        native.event, native.config = event, {**native.config, "installedRoster": True}
+        with patch("agent_manage.adapters.dsh.v0_2_2_rc1.client.discover_labels",
+                   side_effect=[({"flash":"Flash"}, {"flash":"deepseek"}), ({}, {}), ({"flash":"Flash"}, {"flash":"deepseek"})]):
+            await native.model_names()
+            self.assertEqual(events, ["deepseek"])
+            for _ in range(2):
+                native.names_expiry = 0
+                await native.model_names()
+                await native.names_task
+        self.assertEqual((events, native.providers), (["deepseek"], {"flash":"deepseek"}))
+        self.assertNotIn("provider", native.config["model"])
+        await native.close()
+
     async def test_manual_provider_never_queries_a_catalog(self):
-        with patch("agent_manage.adapters.dsh.v0_2_2_rc1.client.discover_names") as fetch:
+        with patch("agent_manage.adapters.dsh.v0_2_2_rc1.client.discover_labels") as fetch:
             self.assertEqual(await self.native("https://provider.example/v1").model_names(), {})
             fetch.assert_not_called()
 
@@ -175,11 +252,143 @@ class ModelNamesTest(unittest.IsolatedAsyncioTestCase):
         from agent_manage.adapters.dsh.v0_2_2_rc1.adapter import DshAdapter
 
         adapter = SimpleNamespace(default="flash", models={"flash":[],"raw":[]},
+                                  references={"flash":"deepseek/flash","raw":"unipay-fun/raw"},
                                   client=SimpleNamespace(model_names=AsyncMock(return_value={"flash":"Flash V4"})))
         adapter.chosen = lambda data: DshAdapter.chosen(adapter, data)
         result = await DshAdapter.selection(adapter, {"id":"t","data":{}}, "threads.models.list")
-        self.assertEqual(result["modelId"], "flash")
-        self.assertEqual([(i["modelId"], i["name"]) for i in result["items"]], [("flash","Flash V4"),("raw","raw")])
+        self.assertEqual(result["modelId"], "deepseek/flash")
+        self.assertEqual([(i["modelId"], i["name"]) for i in result["items"]], [("deepseek/flash","Flash V4"),("unipay-fun/raw","raw")])
+
+
+class ModelReplacementTest(unittest.IsolatedAsyncioTestCase):
+    """The worker process is faked; the replacement decisions are real."""
+
+    async def asyncSetUp(self):
+        from agent_manage.adapters.dsh.v0_2_2_rc1 import client
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.policy = Path(temp.name) / "chat2.json"
+        self.rejected, self.launches, self.events, self.busy = {"bad"}, [], [], False
+        test = self
+
+        class Native(client.Native):
+            async def launch(self, *, recover=True):
+                if self.proc is None:
+                    test.launches.append(self.config["model"]["id"])
+                    if test.launches[-1] in test.rejected:
+                        raise APIError("NOT_READY", "rejected")
+                    self.proc = object()
+
+            async def stop(self):
+                self.proc = None
+
+            async def idle(self):
+                return not test.busy
+
+        async def event(frame):
+            self.events.append(frame["model"]["id"])
+
+        self.store("old")
+        self.native = Native(SimpleNamespace(config_path=self.policy), json.loads(self.policy.read_text()), event, None)
+        await self.native.start()
+        self.addAsyncCleanup(self.native.close)
+
+    def store(self, model):
+        fresh = self.policy.with_suffix(".new")
+        fresh.write_text(json.dumps({"key": "k", "installedRoster": True, "model": {
+            "id": model, "baseUrl": "https://provider.example/v1", "api": "openai-completions"}}))
+        fresh.replace(self.policy)
+
+    async def test_a_rejected_list_is_never_reported_as_current(self):
+        self.store("bad")
+        for _ in range(2):
+            self.assertEqual(await self.native.refresh_model(), "failed")
+            self.assertEqual(self.native.config["model"]["id"], "old")
+        self.assertEqual((self.launches, self.events), (["old"] + ["bad", "old"] * 2, []))
+        # New connections do not restart the worker for the same list again.
+        await self.native.start()
+        self.assertIsNone(self.native.refresh_task)
+        # It can be applied once whatever made it fail is gone.
+        self.rejected.clear()
+        self.assertEqual(await self.native.refresh_model(), "applied")
+        self.assertEqual(await self.native.refresh_model(), "current")
+        self.assertEqual(self.events, ["bad"])
+
+    async def test_a_deferred_failure_is_reported_to_the_next_request(self):
+        from agent_manage.adapters.dsh.v0_2_2_rc1 import client
+
+        self.busy = True
+        self.store("bad")
+        with patch.object(client, "REFRESH_POLL", .01), self.assertLogs(client.LOG, "WARNING"):
+            self.assertEqual(await self.native.refresh_model(), "busy")
+            self.busy = False
+            await asyncio.wait_for(self.native.refresh_task, 5)
+        self.assertEqual(self.native.config["model"]["id"], "old")
+        self.assertEqual(await self.native.refresh_model(), "failed")
+        # Asking again while busy schedules another attempt.
+        self.busy = True
+        self.rejected.clear()
+        with patch.object(client, "REFRESH_POLL", .01):
+            self.assertEqual(await self.native.refresh_model(), "busy")
+            self.busy = False
+            await asyncio.wait_for(self.native.refresh_task, 5)
+        self.assertEqual((self.native.config["model"]["id"], self.events), ("bad", ["bad"]))
+
+
+@unittest.skipUnless(hasattr(socket, "SO_PEERCRED"), "requires Unix peer credentials")
+class RelayHandshakeTest(unittest.IsolatedAsyncioTestCase):
+    async def test_manifest_is_the_first_frame_during_a_model_refresh(self):
+        from agent_manage.adapters.dsh.relay import Relay
+
+        starting, proceed = asyncio.Event(), asyncio.Event()
+
+        async def start():
+            starting.set()
+            await proceed.wait()
+
+        relay = object.__new__(Relay)
+        relay.runtime, relay.generation, relay.peer_uid = "one", "a" * 64, os.getuid()
+        relay.manifest = {"version": "0", "model": {"id": "old"}, "agents": {}}
+        relay.link = relay.writer = None
+        relay.native = SimpleNamespace(start=start)
+        with tempfile.TemporaryDirectory() as folder:
+            path = folder + "/dsh.sock"
+            server = await asyncio.start_unix_server(relay.handle, path)
+
+            async def connect():
+                reader, writer = await asyncio.open_unix_connection(path)
+                self.addCleanup(writer.close)
+                writer.write(json.dumps({"mode": "connect", "runtime": "one", "generation": "a" * 64}).encode() + b"\n")
+                return reader, writer
+
+            async def frame(reader):
+                return json.loads(await asyncio.wait_for(reader.readline(), 5))
+
+            try:
+                first, first_writer = await connect()
+                await asyncio.wait_for(starting.wait(), 5)
+                await relay.event({"event": "models.updated", "model": {"id": "new"}})
+                # The connection is already reserved while its worker starts.
+                second, _ = await connect()
+                self.assertEqual(await asyncio.wait_for(second.readline(), 5), b"")
+                proceed.set()
+                self.assertEqual((await frame(first))["manifest"]["model"], {"id": "new"})
+                await relay.event({"event": "models.updated", "model": {"id": "newer"}})
+                self.assertEqual((await frame(first))["model"], {"id": "newer"})
+                # The place is free again after a disconnect.
+                first_writer.close()
+                for _ in range(100):
+                    if relay.link is None:
+                        break
+                    await asyncio.sleep(.02)
+                third, _ = await connect()
+                self.assertEqual((await frame(third))["manifest"]["model"], {"id": "newer"})
+                # A worker lost during a later handshake still closes the link.
+                relay.lost()
+                self.assertEqual(await asyncio.wait_for(third.readline(), 5), b"")
+            finally:
+                server.close()
 
 
 class CapabilityTest(unittest.TestCase):

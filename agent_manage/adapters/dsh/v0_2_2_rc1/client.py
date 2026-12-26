@@ -2,16 +2,18 @@
 
 import asyncio
 import json
+import logging
 import os
 import re
 import time
 from pathlib import Path
 
 from ....core.errors import APIError
-from .catalog import discover_names, discover_policy, shop_gateway
+from .catalog import discover_labels, discover_policy, shop_gateway
 
 NAMES_TTL, NAMES_RETRY, NAMES_WAIT = 3600, 60, 3
 REFRESH_POLL, REFRESH_DRAIN = 2, 5
+LOG = logging.getLogger(__name__)
 
 
 def image_policy(config):
@@ -44,10 +46,11 @@ class Native:
         self.serial = 0
         self.instance_shell = instance_shell
         self.names, self.names_task, self.names_expiry = {}, None, 0
+        self.providers = {}
         self.open_gate = asyncio.Event()
         self.open_gate.set()
         self.refresh_lock = asyncio.Lock()
-        self.refresh_task = self.policy_stamp = None
+        self.refresh_task = self.policy_stamp = self.rejected_stamp = None
         self.replacing = False
 
     @property
@@ -81,7 +84,10 @@ class Native:
         return None
 
     def watch_model(self):
-        if (self.refresh_task is None or self.refresh_task.done()) and self.changed_model():
+        if self.refresh_task is not None and not self.refresh_task.done():
+            return
+        # A list this worker already rejected is retried only when update-model asks again.
+        if (found := self.changed_model()) and found[0] != self.rejected_stamp:
             self.refresh_task = asyncio.create_task(self.refresh_when_idle())
 
     async def refresh_when_idle(self):
@@ -92,16 +98,17 @@ class Native:
         """Apply a stored model list now, or as soon as the worker is idle."""
         state = await self.replace_model()
         if state == "busy":
+            self.rejected_stamp = None
             self.watch_model()
         return state
 
     async def replace_model(self):
-        from ..relay_link import public_model
-
         async with self.refresh_lock:
             found = self.changed_model()
             if found is None:
                 return "current"
+            stamp, model = found
+            previous = self.config["model"]
             try:
                 if self.failed:
                     return "exited"
@@ -116,8 +123,7 @@ class Native:
                     await asyncio.sleep(0.02)
                 if self.proc is not None and not await self.idle():
                     return "busy"
-                previous = self.config["model"]
-                self.policy_stamp, self.config["model"] = found
+                self.config["model"] = model
                 if self.proc is not None:
                     self.replacing = True
                     try:
@@ -127,17 +133,31 @@ class Native:
                     try:
                         await self.launch(recover=False)
                     except (APIError, OSError):
-                        self.config["model"] = previous
+                        self.reject_model(stamp, previous)
                         await self.launch(recover=False)
                         return "failed"
             except (APIError, OSError):
+                if self.config["model"] is not previous:
+                    self.reject_model(stamp, previous)
                 return "failed"
             finally:
                 self.open_gate.set()
+            self.policy_stamp, self.rejected_stamp = stamp, None
             self.names_expiry = 0
             self.refresh_names()
-            await self.event({"event": "models.updated", "model": public_model(self.config["model"])})
+            await self.publish_models()
             return "applied"
+
+    async def publish_models(self):
+        from ..relay_link import public_model
+
+        await self.event({"event": "models.updated", "model": public_model(self.config["model"], self.providers)})
+
+    def reject_model(self, stamp, previous):
+        """Keep serving the previous list. The stored one stays different, so it is never called current."""
+        if self.rejected_stamp != stamp:
+            LOG.warning("DSH could not load the stored model list; Chat keeps the previous one")
+        self.config["model"], self.rejected_stamp = previous, stamp
 
     async def idle(self):
         return (await self.request("idle", {}))["idle"] is True
@@ -217,12 +237,18 @@ class Native:
             self.names_task = asyncio.create_task(self.load_names())
 
     async def load_names(self):
-        found = await asyncio.to_thread(discover_names, self.config["model"])
+        found, providers = await asyncio.to_thread(discover_labels, self.config["model"])
         self.names = found or self.names
+        # Kept in memory: the worker rejects unknown model fields, also after a rollback.
+        if providers and providers != self.providers and self.config.get("installedRoster") is True:
+            self.providers = providers
+            await self.publish_models()
         self.names_expiry = time.monotonic() + (NAMES_TTL if found else NAMES_RETRY)
 
     async def model_names(self):
-        """Published names are presentation only: never persisted, and stale or absent is fine."""
+        """Published names are presentation only: never persisted, and stale or absent is fine.
+
+        Providers read from the same catalog are published before this returns."""
         self.refresh_names()
         if self.names_task and not self.names:
             await asyncio.wait({self.names_task}, timeout=NAMES_WAIT)

@@ -13,6 +13,7 @@ from ... import __version__
 from ...core.attachment_uploads import disk_io
 from ...core.contracts import METHODS, FUTURE_METHODS
 from ...core.errors import APIError
+from ...core.model_refs import model_reference
 from ...core.store import canonical, now_ms
 from ...path_io import read_without_links
 from ..base import HostIsolation, ResolvedAgentBinding, RuntimeAdapter
@@ -642,8 +643,7 @@ class OpenClawRuntime(RuntimeAdapter):
         provider = model_info.get("modelProvider")
         if not isinstance(model, str) or not model.strip():
             return None
-        return (f"{provider}/{model}" if isinstance(provider, str) and provider.strip()
-                and not model.lower().startswith(provider.lower() + "/") else model)
+        return model_reference(provider, model)
 
     async def configured_thread_models(self):
         catalog = (await self.gateway.call("models.list", {"view": "configured"})).get("models")

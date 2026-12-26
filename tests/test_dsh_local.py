@@ -219,14 +219,15 @@ class DshLocalTests(unittest.TestCase):
             result = update(new)
             self.assertNotIn("test-only", json.dumps(result))
             self.assertEqual((result["current_model_before"], result["current_model_after"], result["applied"]),
-                             ("gone", "vendor/deepseek-v4-pro", "next_use"))
+                             ("unipay-fun/gone", "p/vendor/deepseek-v4-pro", "next_use"))
+            self.assertEqual(result["supported_model_refs"], ["p/vendor/deepseek-v4-pro", "p/kept", "p/z-new"])
             self.assertEqual((result["added"], result["removed"]),
-                             (["vendor/deepseek-v4-pro", "z-new"], ["dropped", "gone"]))
+                             (["p/vendor/deepseek-v4-pro", "p/z-new"], ["unipay-fun/dropped", "unipay-fun/gone"]))
             self.assertFalse(result["restart_required"])
             stored = json.loads(cli.policy.read_text())
             self.assertEqual(cli.policy.stat().st_mode & 0o077, 0)
             self.assertEqual({k: v for k, v in stored.items() if k != "model"},
-                             {k: v for k, v in settings.items() if k != "model"})
+                             {**{k: v for k, v in settings.items() if k != "model"}, "provisionedModel": "gone"})
             self.assertEqual(stored["model"], {
                 "id": "vendor/deepseek-v4-pro", "baseUrl": route, "api": "openai-completions", "maxTokens": 1024,
                 "alternatives": [old["alternatives"][0], {"id": "z-new", "contextWindow": 8192, "vision": False}]})
@@ -239,6 +240,11 @@ class DshLocalTests(unittest.TestCase):
             with self.assertRaises(APIError):
                 update(new, b'{"state":"failed"}\n')
             self.assertEqual(json.loads(cli.policy.read_text()), settings)
+            # Neither does a relay that cannot be asked at all.
+            with patch("agent_manage.adapters.dsh.v0_2_2_rc1.execution.refresh_running_chat",
+                       side_effect=PermissionError("denied")), self.assertRaises(PermissionError):
+                update(new)
+            self.assertEqual(json.loads(cli.policy.read_text()), settings)
             # An unusable catalog, or one with only gateway-wide rows, never empties an instance.
             for payload in (None, catalog(), catalog({"id": "kept"}, base="https://api.dola.io/aigateway/v1")):
                 with self.assertRaises(APIError):
@@ -246,6 +252,43 @@ class DshLocalTests(unittest.TestCase):
                 self.assertEqual(json.loads(cli.policy.read_text()), settings)
             self.assertTrue(update(new, manager=Local(True, root))["dry_run"])
             self.assertEqual(json.loads(cli.policy.read_text()), settings)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file locks")
+    def test_provisioning_can_repeat_after_update_model_replaced_the_default(self):
+        from agent_manage.adapters.dsh.v0_2_2_rc1 import execution
+        from agent_manage.models import CreateInstanceRequest
+
+        def catalog(*ids):
+            return {"content": {"models": {"providers": {"p": {
+                "api": "openai-completions", "baseUrl": "https://unitag.dola.fi/aigateway/shop/v1",
+                "models": [{"id": i} for i in ids]}}}}}
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"UNITAG_DSH_MODEL_ID": "first"}):
+            cli = execution.Local(False, Path(folder))
+            cli.relays = Path(folder) / "relays"
+
+            def request(**changes):
+                return CreateInstanceRequest(**{**dict(
+                    template_name="", model_key="test-only", model_env="test", ai_shop="shop",
+                    base_url="https://example.invalid/", workspace_root=cli.default_workspace()), **changes})
+
+            def refresh(*ids):
+                with patch.object(execution, "fetch_catalog", return_value=catalog(*ids)):
+                    return cli.update_model_catalog()["current_model_after"]
+
+            with patch.object(execution, "discover_policy", side_effect=lambda primary, url: primary):
+                cli.configure_instance(request())
+            for current in ("second", "third"):
+                self.assertEqual(refresh(current), "p/" + current)
+                # The Host repeats the id it first provisioned; the refreshed list stays.
+                for repeat in (request(), request(model="first"), request(model=current)):
+                    cli.configure_instance(repeat)
+                    self.assertEqual(json.loads(cli.policy.read_text())["model"]["id"], current)
+            for changed in (request(model="other"), request(model_key="another"), request(ai_shop="elsewhere")):
+                with self.assertRaises(APIError) as raised:
+                    cli.configure_instance(changed)
+                self.assertEqual(raised.exception.code, "CONFLICT")
+            self.assertEqual(json.loads(cli.policy.read_text())["model"]["id"], "third")
 
     def test_model_settings_are_private_and_public_url_is_not_a_provider(self):
         from agent_manage.adapters.dsh.v0_2_2_rc1.execution import Local
@@ -260,9 +303,14 @@ class DshLocalTests(unittest.TestCase):
                        side_effect=lambda primary, url: {**primary, "alternatives":[{"id":"other"}]}) as fetch:
                 self.assertNotIn("test-only", json.dumps(cli.configure_instance(req)))
             self.assertEqual(fetch.call_args.args[1], "https://unitag.dola.fi/aigateway/api/frontend/aimodels/byProvider/shop")
-            with patch("agent_manage.adapters.dsh.v0_2_2_rc1.execution.discover_names", return_value={"flash":"Flash V4"}):
+            with patch("agent_manage.adapters.dsh.v0_2_2_rc1.execution.discover_labels",
+                       return_value=({"flash":"Flash V4"}, {"flash":"deepseek"})):
                 listed = cli.get_supported_models()
-            self.assertEqual(listed["supported_model_refs"], ["flash","other"])
+                self.assertEqual(cli.get_current_model()["current_model"], "deepseek/flash")
+            self.assertEqual(listed["current_model"], "deepseek/flash")
+            self.assertEqual(listed["supported_model_refs"], ["deepseek/flash","unipay-fun/other"])
+            self.assertEqual([(m["id"], m["model_ref"]) for m in listed["models"]],
+                             [("flash","deepseek/flash"),("other","unipay-fun/other")])
             self.assertEqual([m["name"] for m in listed["models"]], ["Flash V4","other"])
             policy = json.loads(cli.policy.read_text())
             index = root / "workspace/public/index.html"
@@ -273,4 +321,4 @@ class DshLocalTests(unittest.TestCase):
             self.assertEqual(index.read_text(),"existing portfolio")
             self.assertEqual(policy["model"]["baseUrl"], "https://unitag.dola.fi/aigateway/shop/v1")
             self.assertEqual(cli.policy.stat().st_mode & 0o077, 0)
-            self.assertEqual(cli.get_current_model()["current_model"], "flash")
+            self.assertEqual(json.loads(cli.policy.read_text())["model"]["id"], "flash")

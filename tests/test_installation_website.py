@@ -293,7 +293,8 @@ class InstallationWebsiteTests(unittest.IsolatedAsyncioTestCase):
             store.advance("alpha", "setup-1", "dispatching", "running", run_id="run-1")
             store.advance("alpha", "setup-1", "running", "verifying")
             current = generation
-            pools = SimpleNamespace(select=Mock(), admits=lambda instance, token: instance == "alpha" and token == current)
+            pools = SimpleNamespace(select=Mock(), admits=lambda instance, token: instance == "alpha" and token == current,
+                                    replaced=lambda instance, token: token != current)
             pools.select.return_value.engine = "openclaw"
             pools.select.return_value.host.config_path.return_value = Path(temp) / "openclaw.json"
 
@@ -308,9 +309,49 @@ class InstallationWebsiteTests(unittest.IsolatedAsyncioTestCase):
             with patch(target, new=AsyncMock(side_effect=replace_container)):
                 await run_installation_batch(store, pools, None)
             self.assertEqual(store.websites("alpha"), [])
+            # A brief replacement, such as a rolled back rebuild, does not end the installation.
+            await run_installation_batch(store, pools, None)
             self.assertEqual(store.get("alpha", "setup-1")["phase"], "verifying")
             current = generation
             with patch(target, new=AsyncMock(return_value=True)):
                 await run_installation_batch(store, pools, None)
             self.assertEqual(store.get("alpha", "setup-1")["phase"], "installed")
             self.assertEqual(store.websites("alpha")[0]["installation_id"], "setup-1")
+
+    async def test_replaced_container_ends_the_installation_and_frees_its_agent(self):
+        from agent_manage.platform_runtime import SharedPlatformRuntimePool
+
+        old, new = "a" * 64, "c" * 64
+        for phase in ("waitingForRuntime", "dispatching", "running", "verifying", "needsReconciliation", "repairPending"):
+            with self.subTest(phase), tempfile.TemporaryDirectory() as temp:
+                store = InstallationStore(InstanceProfileStore(Path(temp)))
+                accept = lambda key, generation: store.accept("alpha", key, "agent-1", "b" * 64, "/ball-game",
+                                                              dispatch=(generation, "main", ("install.md",)))
+                accept("setup-1", old)
+                with store.database._connect() as db:
+                    db.execute("UPDATE agent_installations SET phase=?, thread_id='t', run_id='r'", (phase,))
+
+                def age():
+                    with store.database._connect() as db:
+                        db.execute("UPDATE agent_installations SET verify_wait_since=verify_wait_since-121")
+
+                pools = object.__new__(SharedPlatformRuntimePool)
+                pools.pools = {}
+                state = lambda: (lambda row: (row["phase"], row["error_code"]))(store.get("alpha", "setup-1"))
+                # A missing binding is not evidence of a replacement, however long it lasts.
+                with patch.object(pools, "profile", return_value=None, create=True):
+                    for _ in range(2):
+                        await run_installation_batch(store, pools, None)
+                        age()
+                self.assertEqual(state(), (phase, None))
+                with patch.object(pools, "profile", return_value={"bindingId": new}, create=True):
+                    await run_installation_batch(store, pools, None)
+                    self.assertEqual(state(), (phase, None))
+                    with self.assertRaisesRegex(ValueError, "active installation"):
+                        accept("setup-2", new)
+                    age()
+                    await run_installation_batch(store, pools, None)
+                self.assertEqual(state(), ("failed", "INSTALL_RUNTIME_REPLACED"))
+                # The original receipt can still be read, and the new container can be set up.
+                self.assertEqual(accept("setup-1", old)["phase"], "failed")
+                self.assertEqual(accept("setup-2", new)["phase"], "waitingForRuntime")

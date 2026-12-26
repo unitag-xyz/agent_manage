@@ -243,6 +243,21 @@ class InstallationStore:
                        + where + " AND verify_wait_gate=? AND verify_wait_since <= CAST(strftime('%s','now') AS INTEGER)-?",
                        (code, self._now(), *scope, gate, seconds))
 
+    def fail_replaced(self, instance, installation, seconds=120):
+        """End work bound to a container that another one has replaced for a while.
+
+        The row can never be dispatched again, and would keep its Agent and path reserved."""
+        where = "WHERE instance_id=? AND installation_id=? AND phase NOT IN ('installed', 'failed')"
+        gate = "runtimeReplaced"
+        with self.database._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE agent_installations SET verify_wait_gate=?, verify_wait_since=strftime('%s','now') "
+                       + where + " AND verify_wait_gate IS NOT ?", (gate, instance, installation, gate))
+            db.execute("UPDATE agent_installations SET phase='failed', error_code='INSTALL_RUNTIME_REPLACED', "
+                       "updated_at_utc=? " + where + " AND verify_wait_gate=? "
+                       "AND verify_wait_since <= CAST(strftime('%s','now') AS INTEGER)-?",
+                       (self._now(), instance, installation, gate, seconds))
+
     def continue_before_hook(self, instance, installation, thread, run):
         with self.database._connect() as db:
             db.execute("""UPDATE agent_installations SET phase='repairPending', run_id=NULL,

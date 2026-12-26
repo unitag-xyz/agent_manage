@@ -195,6 +195,11 @@ class SharedPlatformRuntimePool:
         return (current is None or current[0]["bindingId"] != generation or self._serves(current, value)
                 or self._allows_refresh(current, value))
 
+    def replaced(self, runtime, generation):
+        """Another container is published. An absent or unreadable binding proves nothing."""
+        value = self.profile(runtime)
+        return value is not None and value["bindingId"] != generation
+
     @staticmethod
     def _serves(current, value):
         """Whether the pool made for current[0] stays valid for the published binding."""

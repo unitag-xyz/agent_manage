@@ -65,6 +65,8 @@ async def run_installation_batch(store, pools, probe):
             async with asyncio.timeout(20):
                 job = InstallationJob(store, pools, probe, row)
                 if not job.current():
+                    if pools.replaced(instance, row["generation"]):
+                        await asyncio.to_thread(store.fail_replaced, instance, installation)
                     return
                 native = host_installation(job.pool.engine)(job)
                 if row["phase"] == "verifying" and await native.verify():

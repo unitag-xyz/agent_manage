@@ -41,6 +41,10 @@ Input file combinations are the canonical ordered list of `install.md` and/or
 `install.sh`. A repeat of the same acceptance input is idempotent. A stale
 generation cannot start new work. A root broker replay with identical persisted
 inputs can still recover the original receipt after the generation changes.
+When the Host has published another container for the instance for two minutes, the
+unfinished installation becomes failed with `INSTALL_RUNTIME_REPLACED`; its Agent and
+path can then be installed again under a new ID. A missing or unreadable binding is not
+evidence of a replacement, and the installation keeps waiting.
 Changed input for an existing ID or a conflicting path gives 409.
 Responses use `{ok:true,result:...}`; state is installing, installed or failed.
 An expected URL is not a verified `websiteUrl`.

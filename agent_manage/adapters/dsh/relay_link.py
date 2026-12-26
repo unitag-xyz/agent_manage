@@ -36,8 +36,8 @@ def public_agents(config):
     }
 
 
-def public_model(model):
-    """The selectable models without the provider route."""
+def public_model(model, providers={}):
+    """The selectable models and their catalog provider, without the provider route."""
 
     def describe(model):
         return {
@@ -46,6 +46,7 @@ def public_model(model):
             "reasoningEfforts": dict.fromkeys(
                 model.get("reasoningEfforts") or {}, None
             ),
+            **({"provider": providers[model["id"]]} if model["id"] in providers else {}),
         }
 
     return {**describe(model), "alternatives": [describe(o) for o in model.get("alternatives", [])]}
@@ -61,6 +62,7 @@ def checked_model(model):
         and isinstance(row.get("id"), str) and 0 < len(row["id"]) <= 200
         and type(row.get("vision")) is bool
         and isinstance(row.get("reasoningEfforts"), dict)
+        and ("provider" not in row or isinstance(row["provider"], str) and 0 < len(row["provider"]) <= 100)
         for row in rows
     ) or len({row["id"] for row in rows}) != len(rows):
         raise APIError("RUNTIME_MISMATCH", "Invalid DSH model list")

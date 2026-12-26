@@ -29,7 +29,15 @@ requests and credentials still use the configured `api.dola.io` route.
 `threads.models.list` and `models` show the catalog's published names. The instance side
 reads them without a credential, caches them in memory and never writes them to the
 profile. Models sharing a name also show their ID; an unavailable or conflicting name,
-or an older instance relay, falls back to the ID. Selection always uses `modelId`.
+or an older instance relay, falls back to the ID.
+
+`modelId` and the CLI's model references have the same form as on OpenClaw:
+`provider/model`, with the provider key of the shop catalog. DSH, the stored profile and
+gateway requests keep the catalog ID; only the adapter converts. The provider is read
+together with the names and is not stored. Without one, for example with an older
+instance relay or an unreachable catalog, the reference starts with `unipay-fun/`, the
+provider OpenClaw uses in that case. `threads.models.update` also accepts that form and
+the plain catalog ID. `--model` and `UNITAG_DSH_MODEL_ID` still take the catalog ID.
 
 On a DSH Host the signed order command names are unchanged. DockerManager selects
 the engine using the stored runtime template, stages the managed ZIP, and passes its
@@ -68,8 +76,13 @@ changes. `--dry-run` reports `added` and `removed` without writing. `applied` is
 | `restart_required` | The relay was started by an older release, or its worker has exited. Restart the container to use the stored list. |
 
 Requests made during the restart wait for the new worker. If it rejects the list, the
-command fails and the previous list stays in service. As after any worker restart, task
-IDs end and earlier conversations are not offered to cross-session history tools.
+command fails and the previous list stays in service. A list rejected after `when_idle`
+stays stored but unused; the worker logs a warning, and the next `update-model` tries
+again and fails if it is still rejected. Fix the catalog and run the command again before
+restarting the container, which reads the stored list. Repeating the original provisioning
+command after the default was replaced is accepted and keeps the refreshed list.
+As after any worker restart, task IDs end and earlier conversations are not offered to
+cross-session history tools.
 The shared Manager accepts a changed model list within a container generation only from
 this release on; an older running Manager reports `RUNTIME_MISMATCH`.
 `dola.models.refresh` remains unsupported on the DSH v1 API.

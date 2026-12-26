@@ -6,6 +6,7 @@ import uuid
 from .... import __version__
 from ....core.contracts import FUTURE_METHODS, METHODS
 from ....core.errors import APIError
+from ....core.model_refs import model_references
 from ....core.runtime import CURRENT_WRITE_GUARD
 from ....core.store import now_ms
 from ...base import InlineAttachments, RuntimeAdapter
@@ -108,6 +109,9 @@ class DshAdapter(RuntimeAdapter):
             o["id"]: list(o.get("reasoningEfforts") or {})
             for o in [model, *model.get("alternatives", [])]
         }
+        self.references = model_references(
+            self.models, {o["id"]: o.get("provider") for o in [model, *model.get("alternatives", [])]}
+        )
         self.vision = {
             o["id"]
             for o in [model, *model.get("alternatives", [])]
@@ -493,25 +497,38 @@ class DshAdapter(RuntimeAdapter):
         effort = data.get("effort")
         return model, effort if effort in self.models[model or self.default] else None
 
+    def native_model(self, value):
+        """Resolve a public reference; ids shown before a provider was known stay usable."""
+        if value is None or value in self.models:
+            return value
+        for references in (self.references, model_references(self.models, {})):
+            for model, reference in references.items():
+                if value == reference:
+                    return model
+        raise APIError("INVALID_ARGUMENT", "Unknown model")
+
     async def selection(self, row, method):
+        # The first read also delivers providers, so every reference below agrees.
+        published = await self.client.model_names()
         chosen, effort = self.chosen(row["data"])
         mid = chosen or self.default
         if method == "threads.models.list":
-            names = display_names(self.models, await self.client.model_names())
+            names = display_names(self.models, published)
+            items = {self.references[m]: names[m] for m in self.models}
             return {
                 "threadId": row["id"],
-                "modelId": mid,
+                "modelId": self.references[mid],
                 "usesDefault": chosen is None,
                 "canRestoreDefault": True,
                 "items": [
-                    {"modelId": m, "name": names[m], "available": True}
-                    for m in self.models
+                    {"modelId": reference, "name": name, "available": True}
+                    for reference, name in items.items()
                 ],
             }
         levels = self.models.get(mid, [])
         return {
             "threadId": row["id"],
-            "modelId": mid,
+            "modelId": self.references[mid],
             "thinkingLevel": effort,
             "thinkingDefault": None,
             "thinkingLevels": [{"id": v} for v in levels],
@@ -662,9 +679,7 @@ class DshAdapter(RuntimeAdapter):
         if method in ("threads.models.update", "threads.thinking.update"):
             model, effort = self.chosen(data)
             if method == "threads.models.update":
-                model, effort = p["modelId"], None
-                if model is not None and model not in self.models:
-                    raise APIError("INVALID_ARGUMENT", "Unknown model")
+                model, effort = self.native_model(p["modelId"]), None
             else:
                 effort = p["thinkingLevel"]
                 levels = self.models.get(model or self.default, [])

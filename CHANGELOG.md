@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.0.036 - 2026-12-26
+
+- DSH now returns models as `provider/model` in Chat2 and in `models`, `current-model`
+  and `update-model`, like OpenClaw, using the shop catalog's provider. The Chat2 page
+  can group DSH models by provider, show the current model's name and switch models
+  again. Existing instances need no migration: the stored profile, saved choices and
+  gateway requests keep the catalog ID, which is also still accepted as input. Until an
+  instance's container runs this version, its models appear under `unipay-fun`.
+- DSH `update-model` no longer reports `applied: now` after the chat worker rejected
+  the stored list in the background. The command tries that list again and fails if the
+  worker still rejects it; new connections do not restart the worker for it.
+- A DSH chat connection opened while the model list is being replaced no longer fails
+  with `RUNTIME_MISMATCH`.
+- Creating or configuring a DSH instance again with its original model ID works after
+  `update-model` replaced a withdrawn default. The refreshed list is kept; a different
+  model, key or shop is still rejected. If a running chat cannot be asked to refresh,
+  `update-model` puts the previous list back before it fails.
+- A failed OpenClaw `create-instance` or `add-agent` now restores `openclaw.json` after
+  deleting the Agent it had added. Previously the new model key and settings stayed in
+  the file. A config changed by someone else before that deletion is still left alone.
+- A Host installation whose container was replaced now fails with
+  `INSTALL_RUNTIME_REPLACED` after two minutes instead of staying in progress forever
+  and blocking new installations of that Agent and path.
+- `--dry-run` with `add-weixin-bot` and `delete-weixin-bot` no longer writes or deletes
+  WeChat account files.
+
 ## 1.0.035 - 2026-12-26
 
 - DSH Chat2 and the `models` command now show each model's published catalog name
