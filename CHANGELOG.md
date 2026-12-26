@@ -13,6 +13,12 @@
 - DSH accepts up to 512 chat models per instance, matching OpenClaw Chat2, instead of
   64. An instance installed with more than 64 models cannot start its DSH worker on
   1.0.034 or earlier; reduce its private model list before rolling back.
+- DSH `capabilities.get` now reports `validation`, `maxHistoryLimit`,
+  `historyByteBudget`, `segmentPrecondition` and `nativeSegmentCAS` like OpenClaw.
+  `adapterVersion` is now the Manager version; the DSH version stays in `engineVersion`.
+  After a dedicated DSH worker exits, methods that need it report `not_connected`.
+- Host installation, version selection and optional features now go through declared
+  engine interfaces. Installation behaviour, commands and stored state are unchanged.
 
 ## 1.0.034 - 2026-12-11
 

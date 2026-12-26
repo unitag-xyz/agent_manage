@@ -2,7 +2,7 @@
 
 One entry in `adapters.registry.ENGINES` supplies the engine's local execution factory,
 version-dispatched service runtime factory, and optional trusted platform Host driver.
-Only OpenClaw is registered. CLI command names are not native method names: the
+OpenClaw and DSH are registered. CLI command names are not native method names: the
 parser admits public commands and `CLI_OPERATIONS` maps each to a fixed internal operation.
 CLI arguments, stdin redaction, output envelopes and exit codes remain transport concerns.
 The engine can normalize CLI defaults and validate native prerequisites through
@@ -47,8 +47,7 @@ subset of operations; report UNSUPPORTED rather than constructing OpenClaw as a
 fallback. Static registration rejects a runtime ID already recorded under a
 different engine. Use a new ID rather than reusing its durable objects and receipts.
 Dynamic Host bindings keep engine-specific
-ledger identities without renaming existing OpenClaw ledgers. No DSH
-implementation or automatic installation is included.
+ledger identities without renaming existing OpenClaw ledgers.
 
 ## Adding an engine or a version family
 
@@ -75,7 +74,10 @@ implementation or automatic installation is included.
    engine with no native Gateway token need not invent one. To support inline
    Chat attachments, expose `InlineAttachments`; the service still enforces
    global frame, byte and count budgets.
-5. Run the CLI, Unix HTTP/WSS and platform WSS gates. The test-only second
+5. To accept Host installations, register a `HostInstallation`. It binds the recorded
+   target, reads the engine's own receipts and reports outcomes through the scheduler's
+   `InstallationJob`. Shared scheduling code must not test the engine name.
+6. Run the CLI, Unix HTTP/WSS and platform WSS gates. The test-only second
    engine in `tests/test_engine_extension.py` demonstrates exact selection,
    capability-specific reuse and an ambiguous write that is not retried.
 

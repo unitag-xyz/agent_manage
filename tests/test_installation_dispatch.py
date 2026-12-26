@@ -220,6 +220,7 @@ class InstallationDispatcherTests(unittest.IsolatedAsyncioTestCase):
                                        repair_signature="f" * 64)))
         pools = Mock()
         pools.admits.return_value = True
+        pools.select.return_value.engine = "openclaw"
         pools.select.return_value.host.config_path.return_value = self.root / "openclaw.json"
         chat = ChatLedger(lose_run_reply=True)
         @asynccontextmanager
@@ -245,16 +246,18 @@ class InstallationDispatcherTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.store.get("alpha", "repair")["error_code"], "INSTALL_REPAIR_NO_PROGRESS")
 
     async def test_unstarted_hook_continues_once_after_confirmed_run(self):
-        from agent_manage.host_installation_worker import _hook_not_started
+        from agent_manage.adapters.openclaw.installation import OpenClawInstallation
+        from agent_manage.host_installation_worker import InstallationJob
         config = self.root / "openclaw.json"
         config.write_text("{}")
         hook = self.root / "agent-manage/hooks/main.json"
         hook.parent.mkdir(parents=True)
         pools = Mock()
+        pools.select.return_value.engine = "openclaw"
         pools.select.return_value.host.config_path.return_value = config
         row = dict(instance_id="alpha", generation="gen", native_agent_id="main", installation_id="missing", repair_after=0)
         async def unstarted():
-            return await _hook_not_started(pools, row)
+            return await OpenClawInstallation(InstallationJob(self.store, pools, None, row)).not_started()
         hook.write_text("bad")
         self.assertFalse(await unstarted())
         hook.unlink()
@@ -311,6 +314,7 @@ class InstallationDispatcherTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["phase"], "verifying")
         pools = Mock()
         pools.admits.return_value = True
+        pools.select.return_value.engine = "openclaw"
         pools.select.return_value.host.config_path.return_value = self.root / "openclaw.json"
         receipt = self.root / "agent-manage/hooks/web.json"
         receipt.parent.mkdir(parents=True)
@@ -415,6 +419,7 @@ class InstallationDispatcherTests(unittest.IsolatedAsyncioTestCase):
             store.advance("alpha", "web", old, new, **ids)
         pools = Mock()
         pools.admits.return_value = True
+        pools.select.return_value.engine = "openclaw"
         pools.select.return_value.host.config_path.return_value = self.root / "config.json"
         hook = self.root / "agent-manage/hooks/web.json"
         hook.parent.mkdir(parents=True)

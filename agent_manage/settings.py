@@ -19,6 +19,9 @@ class ModelGateway:
     """A model gateway host with derived API and catalog endpoints."""
 
     origin: str
+    # Other host names under which the same service publishes its catalog rows.
+    # They identify a route; requests and credentials always use `origin`.
+    aliases: tuple[str, ...] = ()
 
     @property
     def base_url(self) -> str:
@@ -47,7 +50,7 @@ class ModelGateway:
 
 MODEL_GATEWAY_CONFIGS: Mapping[str, ModelGateway] = MappingProxyType(
     {
-        "global": ModelGateway("https://api.dola.io"),
+        "global": ModelGateway("https://api.dola.io", aliases=("https://api.unitag.xyz",)),
         "test": ModelGateway("https://unitag.dola.fi"),
         "cn": ModelGateway("https://api.dolaio.cn"),
     }

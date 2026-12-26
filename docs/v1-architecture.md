@@ -59,8 +59,10 @@ agent_manage/
     │       ├── adapter.py               # 统一方法、对象归属、能力声明
     │       ├── gateway.py               # OpenClaw 原生 Gateway 连接
     │       └── projection.py            # 原生消息到 v1 数据结构
-    └── dsh/                             # 仅显式登记的独立本地 Runtime
+    └── dsh/                             # 专用本地 Runtime 或共享 Host 的私有 relay
         ├── factory.py
+        ├── version.py                   # 版本 → 实现目录
+        ├── installation.py              # Host 安装的底座部分
         └── v0_2_2_rc1/
             ├── adapter.py
             ├── client.py
@@ -74,8 +76,18 @@ agent_manage/
 
 共享 Host 在可信绑定中读取 `engine`；旧绑定省略该字段时仍使用 OpenClaw。平台接入工厂
 负责校验底座配置和组装原生连接，再由运行时工厂选择版本实现。实例和代际校验、挂载隔离、
-租约及操作回执仍由公共层负责。当前仅注册 OpenClaw；已有 CLI 安装入口不改名、不新增参数，
-也不要求通过统一服务安装。后续接入其他底座时再按其真实安装与生命周期定义合同。
+租约及操作回执仍由公共层负责。当前注册 OpenClaw 和 DSH；已有 CLI 安装入口不改名、不新增参数，
+也不要求通过统一服务安装。
+
+Host 安装由公共调度器和底座的 `HostInstallation` 共同完成。底座实现位于
+`adapters/<engine>/installation.py`，并在 `registry.py` 的 `EngineDriver.host_installation` 注册：
+
+- `bind` 核对 Host 记录的安装目标，返回 Chat 服务、Agent、提示和本次运行的私有上下文。
+- `not_started` 只在有明确证据时确认安装从未开始。
+- `verify` 读取底座自己的回执，通过 `InstallationJob` 写入结果。
+
+公共层负责调度、重试、代际校验和网站探测，不按底座名称分支。未注册安装实现的底座只推迟自己的
+安装。适配器的可选能力必须在 `base.py` 声明；`tests/test_adapter_boundary.py` 检查这两条规则。
 
 ## 对象与数据流
 

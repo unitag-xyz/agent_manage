@@ -3,11 +3,13 @@
 import asyncio
 import uuid
 
+from .... import __version__
 from ....core.contracts import FUTURE_METHODS, METHODS
 from ....core.errors import APIError
 from ....core.runtime import CURRENT_WRITE_GUARD
 from ....core.store import now_ms
-from ...base import InlineAttachments
+from ...base import InlineAttachments, RuntimeAdapter
+from ..version import NATIVE_TESTED
 from .catalog import display_names
 from .client import Native
 from .initial_thread import mark_initial_open, register_initial_threads
@@ -62,9 +64,14 @@ COMMON = {
     "targets.list",
     "environments.list",
 }
+# Answered from the Manager ledger, so still readable after the native worker has exited.
+STORED = {"runs.get", "runs.lookup"}
+ROSTER = {"agents.list", "chat.sidebar", "threads.list"}
+MAX_HISTORY_LIMIT = 200
+HISTORY_BYTE_BUDGET = 512000  # `page` in worker.mjs stops after the row that crosses this.
 
 
-class DshAdapter:
+class DshAdapter(RuntimeAdapter):
     engine = "dsh"
     supported = True
     local_inline_images = True
@@ -121,8 +128,11 @@ class DshAdapter:
         self.idle_relay = False
 
     def capabilities(self):
+        # A worker that has not started yet is ready: the first request starts it.
+        usable = COMMON | STORED | (set() if self.installed_roster else ROSTER)
         methods = {
-            m: {"support": "adapted", "readiness": "ready"}
+            m: {"support": "adapted",
+                "readiness": "not_connected" if self.client.failed and m not in usable else "ready"}
             if m in READS | WRITES | COMMON
             else {"support": "unsupported", "readiness": "unavailable"}
             for m in (*METHODS, *FUTURE_METHODS)
@@ -132,12 +142,17 @@ class DshAdapter:
             "engine": self.engine,
             "engineVersion": self.version,
             "adapter": "dsh",
-            "adapterVersion": self.version,
-            "testedVersions": [self.version],
+            "adapterVersion": __version__,
+            "testedVersions": sorted(NATIVE_TESTED),
+            "validation": "native-tested" if self.version in NATIVE_TESTED else "unverified",
             "eventReplay": False,
             "historyWatermark": False,
+            "segmentPrecondition": "manager_serialized",
+            "nativeSegmentCAS": False,
+            "maxHistoryLimit": MAX_HISTORY_LIMIT,
+            "historyByteBudget": HISTORY_BYTE_BUDGET,
             "methods": methods,
-            "lifecycleOwner": "external",
+            "lifecycleOwner": self.context.lifecycle,
         }
 
     def obj(self, kind, ident):
@@ -398,7 +413,7 @@ class DshAdapter:
                     raise APIError("NOT_FOUND", "No delivery at this position")
             return {"message": self.dto(row["id"], seg, raw)}
         limit = p.get("limit", 30)
-        if type(limit) != int or not 1 <= limit <= 200:
+        if type(limit) != int or not 1 <= limit <= MAX_HISTORY_LIMIT:
             raise APIError("INVALID_ARGUMENT", "Invalid page size")
         back = p.get("edge", "end") == "end"
         offset = None
@@ -716,7 +731,7 @@ class DshAdapter:
                             "effort": data.get("effort"),
                             "images": p.get("attachments", []),
                             "offered": offered,
-                            **({"setupJob": p["_dshSetupJob"]} if "_dshSetupJob" in p else {}),
+                            **({"setupJob": p["_installationRun"]} if "_installationRun" in p else {}),
                         },
                     )
                 if not data.get("derivedTitle"):

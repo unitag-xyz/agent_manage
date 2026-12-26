@@ -9,8 +9,6 @@ from urllib.request import Request, urlopen
 
 from ....settings import MODEL_GATEWAY_CONFIGS
 
-# The global gateway publishes its catalog under a second host name for the same service.
-CATALOG_ORIGINS = {MODEL_GATEWAY_CONFIGS["global"].origin: ("https://api.unitag.xyz",)}
 # Same 512-model budget as OpenClaw Chat2, counting the default; model.mjs enforces it.
 MAX_ALTERNATIVES = 511
 
@@ -34,7 +32,7 @@ def catalog_routes(primary):
     if bound := shop_gateway(primary["baseUrl"]):
         gateway, _ = bound
         # The gateway-wide rows describe models, not permission to add them.
-        for origin in (gateway.origin, *CATALOG_ORIGINS.get(gateway.origin, ())):
+        for origin in (gateway.origin, *gateway.aliases):
             shop_routes.add(origin + primary["baseUrl"][len(gateway.origin):])
             metadata_routes.add(origin + gateway.base_url[len(gateway.origin):])
     return shop_routes, metadata_routes

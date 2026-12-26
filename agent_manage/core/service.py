@@ -382,9 +382,9 @@ class Service:
             self.store.finish(operation_id, "running")
             adapter = self.adapter(params["runtimeId"])
             native_params = {**params, "_operationId": operation_id}
-            native_params.pop("_dshSetupJob", None)
-            if method == "runs.create" and "_dshSetupJob" in lease.context:
-                native_params["_dshSetupJob"] = lease.context["_dshSetupJob"]
+            native_params.pop("_installationRun", None)
+            if method == "runs.create" and "_installationRun" in lease.context:
+                native_params["_installationRun"] = lease.context["_installationRun"]
             if method == "runs.create" and params.get("attachments"):
                 # Older clients supplied the basename in relativePath for standalone files.
                 native_params["attachments"] = [{key: value for key, value in item.items() if key != "relativePath"}

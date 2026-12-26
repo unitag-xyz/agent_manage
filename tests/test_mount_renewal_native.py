@@ -58,7 +58,7 @@ require('node:http').createServer((req,res)=>{
         def source(agent, path, installation):
             return site_source(cfg, root / "workspace", agent, path, installation, str(ws), include_origin=True)
         host = SimpleNamespace(config_path=lambda: cfg, installation_site_source=source)
-        pools = SimpleNamespace(admits=lambda i,g:(i,g)==("alpha",gen), select=lambda *_:SimpleNamespace(host=host))
+        pools = SimpleNamespace(admits=lambda i,g:(i,g)==("alpha",gen), select=lambda *_:SimpleNamespace(engine="openclaw",host=host))
         before = {"outsideRoutes":route_stamp(live.read_text(),prefix)}
         original = None
         for job in ("first","next"):

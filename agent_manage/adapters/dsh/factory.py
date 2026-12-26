@@ -9,6 +9,7 @@ from pathlib import Path
 from ...core.runtime import RuntimeContext
 from ..base import UnsupportedRuntimeAdapter
 from ...core.errors import APIError
+from .version import implementation, load_implementation
 
 
 def installed_version():
@@ -20,12 +21,12 @@ def installed_version():
 
 
 def create_local(options):
-    if installed_version() != "0.2.2-rc.1":
+    execution = load_implementation(installed_version(), "local", "execution")
+    if execution is None:
         raise APIError("UNSUPPORTED_VERSION", "No local adapter for this DSH version")
     if any((options.executable, options.project_dir, options.template_root, options.config_path)):
         raise APIError("UNSUPPORTED", "DSH Host uses its own fixed instance layout")
-    from .v0_2_2_rc1.execution import Local
-    return Local(options.dry_run)
+    return execution.Local(options.dry_run)
 
 
 def create_adapter(registration, store, workers, publish):
@@ -33,8 +34,7 @@ def create_adapter(registration, store, workers, publish):
 
     target = registration.get("_relay")
     if isinstance(target, RelayTarget):
-        from .v0_2_2_rc1.adapter import DshAdapter
-
+        version = target.manifest["version"]
         ctx = RuntimeContext(
             registration["id"],
             registration["environmentId"],
@@ -42,10 +42,10 @@ def create_adapter(registration, store, workers, publish):
             target.mount,
             inherit_process_env=False,
         )
-        return DshAdapter(
+        return load_implementation(version, "relay", "adapter").DshAdapter(
             registration,
             ctx,
-            target.manifest["version"],
+            version,
             target.manifest,
             store,
             publish,
@@ -57,13 +57,12 @@ def create_adapter(registration, store, workers, publish):
     ):
         raise ValueError("DSH currently requires a dedicated local runtime")
     context, config, version = local_policy(registration)
-    if version != "0.2.2-rc.1":
+    implemented = load_implementation(version, "runtime", "adapter")
+    if implemented is None:
         return UnsupportedRuntimeAdapter(
             registration, context, engine="dsh", version=version
         )
-    from .v0_2_2_rc1.adapter import DshAdapter
-
-    return DshAdapter(registration, context, version, config, store, publish)
+    return implemented.DshAdapter(registration, context, version, config, store, publish)
 
 
 def local_policy(registration):
@@ -95,11 +94,11 @@ def local_policy(registration):
         home=path.parent,
         inherit_process_env=False,
     )
-    if version != "0.2.2-rc.1":
+    if implementation(version, "runtime") is None:
         return context, config, version
     if config.get("installedRoster") is True:
-        from .v0_2_2_rc1.roster import installed_agents
-        config["agents"] = installed_agents(path.parent)
+        roster = load_implementation(version, "runtime", "roster")
+        config["agents"] = roster.installed_agents(path.parent)
     agents = config["agents"]
     if (
         not isinstance(agents, dict)

@@ -1504,6 +1504,32 @@ export function apply(ctx) {
         )
         self.assertEqual(full["message"]["content"][0]["text"], prompt)
 
+    async def test_capabilities_follow_the_native_worker(self):
+        ws = await self.ws()
+        caps = await self.rpc(ws, "capabilities.get")
+        self.assertEqual((caps["validation"], caps["maxHistoryLimit"]), ("native-tested", 200))
+        self.assertEqual(caps["methods"]["runs.create"]["readiness"], "ready")
+        [agent, _] = (await self.rpc(ws, "agents.list"))["items"]
+        thread = await self.op(ws, "threads.create", agentId=agent["agentId"])
+        self.release.set()
+        run = await self.op(ws, "runs.create", threadId=thread["threadId"], message="hello",
+                            expectedCurrentSegmentId=thread["currentSegmentId"])
+        for _ in range(150):
+            if (await self.rpc(ws, "runs.get", runId=run["runId"]))["status"] == "completed":
+                break
+            await asyncio.sleep(.02)
+        native = self.service.adapter("one").client
+        native.proc.kill()
+        await asyncio.gather(native.reader, return_exceptions=True)
+        caps = await self.rpc(ws, "capabilities.get")
+        self.assertEqual(caps["methods"]["runs.create"],
+                         {"support": "adapted", "readiness": "not_connected", "authorized": True})
+        # What is still reported ready must really answer without the worker.
+        self.assertEqual(caps["methods"]["runs.get"]["readiness"], "ready")
+        self.assertEqual((await self.rpc(ws, "runs.get", runId=run["runId"]))["status"], "completed")
+        self.assertEqual(caps["methods"]["threads.list"]["readiness"], "ready")
+        self.assertEqual(len((await self.rpc(ws, "threads.list", agentId=agent["agentId"]))["items"]), 1)
+
     async def test_native_image_input_and_scoped_resource(self):
         import base64
         import hashlib

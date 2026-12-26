@@ -44,10 +44,15 @@ class Native:
         self.instance_shell = instance_shell
         self.names, self.names_task, self.names_expiry = {}, None, 0
 
+    @property
+    def failed(self):
+        """The worker exited; it is never restarted implicitly because a run's outcome may be unknown."""
+        return self.proc is not None and self.reader is not None and self.reader.done()
+
     async def start(self):
         async with self.start_lock:
             if self.proc is not None:
-                if self.reader.done():
+                if self.failed:
                     raise APIError("NOT_READY", "Restart the failed DSH runtime")
                 return
             import fcntl
@@ -131,7 +136,7 @@ class Native:
 
     async def installed_catalog(self):
         from .roster import installed_agents
-        from ..relay_link import FAMILY, public_manifest
+        from ..relay_link import public_agents
         await self.start()
         async with self.roster_lock:
             root = self.ctx.state_dir
@@ -146,7 +151,7 @@ class Native:
                     await self.exchange("roster.update", {"agents": changed})
                 self.config["agents"] = agents
                 self.roster_stamp = stamp
-            return public_manifest(self.config, FAMILY)["agents"]
+            return public_agents(self.config)
 
     async def read(self):
         try:

@@ -184,7 +184,7 @@ class InstallationWebsiteTests(unittest.IsolatedAsyncioTestCase):
                             self.assertFalse(store.websites("alpha"))
                         host.installation_site_source.return_value = (
                             "current-managed-proxy" if unchanged_reinstall else hashlib.sha256(page).hexdigest())
-                        with patch("agent_manage.host_installation_worker.read_task", return_value={"status": "running"}):
+                        with patch("agent_manage.adapters.openclaw.installation.read_task", return_value={"status": "running"}):
                             await run_installation_batch(store, pools, client)
                         self.assertEqual(poll()["phase"], "verifying")
                         self.assertFalse(store.websites("alpha"))
@@ -294,6 +294,7 @@ class InstallationWebsiteTests(unittest.IsolatedAsyncioTestCase):
             store.advance("alpha", "setup-1", "running", "verifying")
             current = generation
             pools = SimpleNamespace(select=Mock(), admits=lambda instance, token: instance == "alpha" and token == current)
+            pools.select.return_value.engine = "openclaw"
             pools.select.return_value.host.config_path.return_value = Path(temp) / "openclaw.json"
 
             async def replace_container(*_):

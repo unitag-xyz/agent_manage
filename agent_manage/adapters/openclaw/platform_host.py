@@ -3,7 +3,6 @@
 import asyncio
 import json
 import re
-import shlex
 import stat
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -13,40 +12,6 @@ from .upload_delivery import OpenClawUploadDelivery
 from .version import config_reader, implementation
 from ...core.errors import APIError
 from ...path_io import read_without_links
-
-
-def installation_runtime_hint(*, workspace, instance, installation, agent, prefix, repair):
-    bound = (f"Bound container workspace (path, not a command): {json.dumps(workspace)}. "
-             if workspace else "No workspace path was supplied; confirm the registered Agent workspace before writing. ")
-    scope = ["--instance", instance, "--installation", installation, "--agent", agent]
-    if prefix:
-        scope += ["--prefix", prefix]
-    def command(name, *extra):
-        return shlex.join(["python3", "-IB", "/opt/unitag-agent-manager/current/scripts/installation_tools.py",
-                           name, *scope, *extra])
-    inspect = command("inspect", *(["--existing-only"] if repair else []))
-    hint = (bound + "Use only the bound workspace as the container user. No sudo, systemctl, Docker socket, "
-            "host mounts or global installs.")
-    launcher = shlex.join(["python3", "-IB", "/opt/unitag-agent-manager/current/scripts/installation_task.py",
-                          "--agent", agent, "--installation", installation, "--attempt", str(max(0, repair)), "--"])
-    hint += ("\nLaunch the whole documented final setup command (including post-hook steps) in this workspace:\n" +
-             launcher + " COMMAND [ARGS...]\nNo secrets in argv. On running: report installation in progress "
-             "and end the turn. Do not poll or claim success. Host waits for completion.")
-    if prefix:
-        hint += ("\nBefore the hook, capture the scoped route baseline once (reuse it on repair):\n" + inspect +
-                 "\nThe host owns the public route. If the package also configures nginx, use its supported "
-                 "local-service mode where available: when install.sh supports --local, append --local-service "
-                 "to the managed agent-install command only if it preserves the package's access controls. "
-                 "Never replace the default route or another site's route. "
-                 "Static sites: publish beneath the assigned prefix and verify without --managed-proxy. "
-                 "For an HTTP service, skip mount only for mountRecheck.state=confirmed; otherwise bind this "
-                 "installation to the actual private listener:\n" + command("mount") +
-                 " --port PORT --token-header NAME --token-file FILE\n"
-                 "For an app without proxy authentication use --port PORT --no-proxy-token instead. "
-                 "FILE is a workspace-relative private token file; never print its value. "
-                 "Verify website delivery once (assigned page and its static assets):\n" + command("verify") +
-                 " --managed-proxy\nAn old URL returning 200 is not a receipt for this installation.")
-    return hint
 
 
 class OpenClawPlatformHost:

@@ -233,6 +233,8 @@ DSH 的 `image_generate`、`workspace_deliver`、`deliver_text_file` 成功交�
 ## 能力与后续模块
 
 方法分别返回 `support`、`readiness`、`authorized`。Gateway 未连接是 not_connected，不是功能不存在。
+`engineVersion` 是底座版本，`adapterVersion` 是 Manager 版本，两个底座含义相同。`maxHistoryLimit` 和 `historyByteBudget` 给出历史分页上限。
+DSH worker 按需启动，尚未启动时仍为 ready；进程退出后，依赖它的方法返回 not_connected，直到运行实例重启。经共享 Host relay 连接时，Manager 看不到容器内 worker 的状态，以实际请求结果为准。
 当前按实际 package.json 检测 July 家族，2026.7.1-2 完成真实协议测试；其他补丁只表示可尝试的家族适配，validation=unverified。
 已注册底座的版本无匹配实现时，`capabilities.get` 返回实际探测版本、`adapter: null` 和未支持的底座能力。底座读写操作返回 `UNSUPPORTED_VERSION`。接口实现与版本目录规则见 [新底座与版本适配](v1-architecture.md#新底座与版本适配)。
 DSH Runtime 支持会话级的一次性审批和阻塞式结构化问答，见 [DSH 方法、事件和平台接入边界](dsh-chat2.md)。OpenClaw 不声明这两组方法。未实现的任务队列、记忆管理、分享、Site 和远程管理明确 unsupported。

@@ -181,6 +181,45 @@ class ModelNamesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(i["modelId"], i["name"]) for i in result["items"]], [("flash","Flash V4"),("raw","raw")])
 
 
+class CapabilityTest(unittest.TestCase):
+    def capabilities(self, *, failed=False, roster=True):
+        from agent_manage.adapters.dsh.v0_2_2_rc1.adapter import DshAdapter
+
+        adapter = object.__new__(DshAdapter)
+        adapter.runtime_id, adapter.version, adapter.installed_roster = "one", "0.2.2-rc.1", roster
+        adapter.client = SimpleNamespace(failed=failed)
+        adapter.context = SimpleNamespace(lifecycle="external")
+        return adapter.capabilities()
+
+    def test_report_matches_the_common_contract(self):
+        from agent_manage import __version__
+
+        result = self.capabilities()
+        self.assertEqual((result["engineVersion"], result["adapterVersion"]), ("0.2.2-rc.1", __version__))
+        self.assertEqual((result["validation"], result["testedVersions"]), ("native-tested", ["0.2.2-rc.1"]))
+        self.assertEqual((result["maxHistoryLimit"], result["historyByteBudget"]), (200, 512000))
+        self.assertEqual((result["segmentPrecondition"], result["nativeSegmentCAS"]), ("manager_serialized", False))
+        self.assertEqual(result["methods"]["questions.answer"], {"support":"adapted","readiness":"ready"})
+        for absent in ("models.list", "threads.delete", "usage.cost", "channels.list"):
+            self.assertEqual(result["methods"][absent], {"support":"unsupported","readiness":"unavailable"})
+
+    def test_byte_budget_is_the_native_worker_limit(self):
+        from agent_manage.adapters.dsh.v0_2_2_rc1 import adapter
+
+        worker = Path(adapter.__file__).with_name("worker.mjs").read_text(encoding="utf-8")
+        self.assertIn(f"bytes > {adapter.HISTORY_BYTE_BUDGET}", worker)
+
+    def test_exited_worker_is_not_reported_ready(self):
+        for roster, sidebar in ((True, "not_connected"), (False, "ready")):
+            methods = self.capabilities(failed=True, roster=roster)["methods"]
+            for name in ("runs.create", "messages.list", "threads.models.list"):
+                self.assertEqual(methods[name], {"support":"adapted","readiness":"not_connected"})
+            self.assertEqual(methods["chat.sidebar"]["readiness"], sidebar)
+            for name in ("runs.get", "operations.lookup", "capabilities.get"):
+                self.assertEqual(methods[name]["readiness"], "ready")
+            self.assertEqual(methods["threads.delete"]["readiness"], "unavailable")
+
+
 class SidebarInstallationTest(unittest.TestCase):
     def resolve(self, live, signed):
         profile = {"instanceIdentify": "demo", "bindingId": "b"}

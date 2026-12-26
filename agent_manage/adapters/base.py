@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Awaitable, Callable, Protocol, runtime_checkable
 
 from ..core.contracts import FUTURE_METHODS, METHODS
 from ..core.errors import APIError
 from ..core.runtime import RuntimeContext
 
 if TYPE_CHECKING:
-    from ..core.service import Workers
+    from ..core.service import Service, Workers
     from ..platform_exchange import PlatformChatGrant
 
 
@@ -51,6 +51,10 @@ class ResolvedAgentBinding:
     installation_id: str
 
 
+class UploadDelivery(Protocol):
+    def available(self) -> bool: ...
+
+
 class HostBoundRuntime(Protocol):
     @property
     def host_isolation(self) -> HostIsolation | None: ...
@@ -87,6 +91,74 @@ class RuntimeAdapter(Protocol):
         offset: int | None = None, length: int | None = None,
     ) -> dict: ...
     async def close(self) -> None: ...
+
+    # Optional features. Shared code may probe only names declared here, so an engine that
+    # leaves one out gets this documented default rather than a silently missing attribute.
+    host_isolation: HostIsolation | None = None
+    instance_chat: bool = False
+    inline_attachments: InlineAttachments | None = None
+    local_inline_images: bool = False
+    inline_attachment_files: bool = False
+    native_inline_files: Callable[[], NativeInlineFiles | None] | None = None
+    upload_delivery: UploadDelivery | None = None
+    http_attachment_uploads: bool = False
+    resolve_agent_binding: Callable[[str], ResolvedAgentBinding] | None = None
+    resolve_installed_agents: Callable[[dict[str, str]], dict[str, str]] | None = None
+    resolve_sidebar_installations: Callable[[list], dict[str, str]] | None = None
+
+
+@dataclass(frozen=True)
+class InstallationTarget:
+    """A package binding recorded by the Host, never a browser claim."""
+
+    instance: str
+    generation: str
+    installation: str | None
+    native_agent_id: str
+    agent_binding: str
+    dispatch: dict | None
+    actions: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class InstallationSession:
+    # Resolved once by `bind`, so the lease and the Agent belong to the same Chat ledger.
+    service: Service
+    agent_id: str
+    runtime_hint: Callable[..., str] | None = None
+    hook_hint: Callable[..., str] | None = None
+    requires_receipt: bool = False
+    # Opaque engine value delivered with this session's runs as `_installationRun`.
+    run_context: str | None = None
+
+
+class HostInstallation(Protocol):
+    """Engine half of one scheduled installation; `job` is the scheduler's InstallationJob."""
+
+    # Optional: an engine without separately supervised tasks sets this to None.
+    task_record: Callable[[], Awaitable[dict | None]] | None
+
+    def __init__(self, job): ...
+    @staticmethod
+    async def bind(pool, target: InstallationTarget) -> InstallationSession:
+        """Verify the target against native state before returning its Agent."""
+        ...
+    async def verify(self) -> bool:
+        """Record a verifying step's outcome; False means there is no evidence to wait for."""
+        ...
+    async def not_started(self) -> bool:
+        """True only with positive evidence that the installation never began."""
+        ...
+
+
+class PlatformHostOptions(Protocol):
+    """Optional PlatformHost members, probed on the driver with these absent-means-no semantics."""
+
+    shared_optional_profile_fields: set[str]
+    @staticmethod
+    def allows_profile_refresh(old: dict, new: dict) -> bool: ...
+    @staticmethod
+    def website_retired(mount: str, site: dict) -> bool: ...
 
 
 class PlatformHost(Protocol):

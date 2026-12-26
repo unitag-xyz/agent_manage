@@ -11,10 +11,10 @@ from pathlib import Path
 
 from ...core.attachment_uploads import CHUNK_BYTES, disk_io
 from ...core.errors import APIError
+from .version import implementation
 
 LIMIT = 8 * 1024 * 1024
 REQUEST_LIMIT = 24 * 1024 * 1024 + 4096
-FAMILY = "0.2.2-rc.1"
 
 
 def encode(frame, limit=LIMIT):
@@ -27,6 +27,13 @@ def encode(frame, limit=LIMIT):
     if len(data) > limit:
         raise APIError("REQUEST_TOO_LARGE", "DSH relay frame exceeds its limit")
     return data
+
+
+def public_agents(config):
+    return {
+        k: {f: v[f] for f in ("name", "templateIdentify") if f in v}
+        for k, v in config["agents"].items()
+    }
 
 
 def public_manifest(config, version):
@@ -47,10 +54,7 @@ def public_manifest(config, version):
             **describe(m),
             "alternatives": [describe(o) for o in m.get("alternatives", [])],
         },
-        "agents": {
-            k: {f: v[f] for f in ("name", "templateIdentify") if f in v}
-            for k, v in config["agents"].items()
-        },
+        "agents": public_agents(config),
     }
 
 
@@ -86,7 +90,7 @@ async def open_bound(sock, runtime, generation, mode):
         m = reply.get("manifest")
         if (
             not isinstance(m, dict)
-            or m.get("version") != FAMILY
+            or implementation(m.get("version"), "relay") is None
             or set(m) - {"installedRoster"} != {"version", "model", "agents"}
             or ("installedRoster" in m and m["installedRoster"] is not True)
         ):
@@ -110,6 +114,9 @@ class RelayTarget:
 
 
 class RelayClient:
+    # A dropped relay reconnects on the next request, so it is never permanently failed.
+    failed = False
+
     def __init__(self, target, event, lost):
         self.target, self.event, self.lost = target, event, lost
         self.lock = asyncio.Lock()
